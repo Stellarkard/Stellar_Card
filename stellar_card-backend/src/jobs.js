@@ -1754,7 +1754,6 @@ async function syncCardBalancesGuarded() {
 }
 
 // ── Interval registry ─────────────────────────────────────────────────────────
-=======
 
 // ── Nightly daily-stats job (issue #1008) ────────────────────────────────────
 //
@@ -1874,7 +1873,6 @@ function startJobs() {
   _jobIntervals.push(setInterval(syncCardBalancesGuarded, CARD_BALANCE_SYNC_INTERVAL_MS));
 
   log('background jobs started');
-=======
 }
 
 // Cancel every interval started by startJobs(). Called from the
