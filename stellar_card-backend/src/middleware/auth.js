@@ -12,6 +12,7 @@
 
 const bcrypt = require('bcryptjs');
 const db = require('../db');
+const { parseStoredScopes } = require('../lib/api-key-scopes');
 const { validateApiKeyFormat } = require('../lib/api-key');
 const { verifyCredential } = require('../mpp/credential');
 
@@ -248,7 +249,8 @@ module.exports = async function auth(req, res, next) {
       });
     }
 
-    req.apiKey = candidate;
+    // Parsed scopes travel with the key. Legacy NULL rows keep full access.
+    req.apiKey = { ...candidate, scopes: parseStoredScopes(candidate.scopes) };
     // F2-auth (2026-04-15): track last-seen for agent connection status,
     // but truly fire-and-forget. better-sqlite3 `.run()` throws on any
     // write failure (database locked, disk full, WAL checkpoint collision,
