@@ -1,29 +1,32 @@
+// Responsive navigation. Three variants:
+//   horizontal  below 768px: a fixed top bar with a hamburger that opens a panel;
+//               at 768px and up: an inline row of links.
+//   vertical    a stacked list, always visible.
+//   sidebar     a column for the sidebar, sticky on desktop. Keyboard arrows are off.
+// Viewport rules (issue #851): the mobile bar is fixed with a backdrop blur, a
+// spacer keeps content from sitting under it, and labels truncate so a 375px
+// screen has no horizontal scroll.
+
 'use client';
 
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
-
-import { useEffect, useRef, useState, useCallback } from 'react';
-import type { ReactNode, KeyboardEvent } from 'react';
-
-import { useEffect, useState } from 'react';
-import type { ReactNode } from 'react';
+import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { isActivePath } from './navigationConfig';
 
-
-interface NavItem {
+export interface NavItem {
   href: string;
   label: string;
   icon?: ReactNode;
   description?: string;
 }
 
-interface ResponsiveNavProps {
+export interface ResponsiveNavProps {
   items: NavItem[];
   className?: string;
   onNavigate?: (href: string) => void;
   variant?: 'horizontal' | 'vertical' | 'sidebar';
-  /** Enable keyboard navigation (arrow keys, enter, escape) */
+  /** Enable keyboard navigation (arrow keys, Home, End, Escape). Ignored for sidebar. */
   enableKeyboardNav?: boolean;
 }
 
@@ -36,67 +39,71 @@ export function ResponsiveNav({
 }: ResponsiveNavProps) {
   const pathname = usePathname() || '';
   const [mobileOpen, setMobileOpen] = useState(false);
-
   const [focusedIndex, setFocusedIndex] = useState<number | null>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
+  const menuRef = useRef<HTMLElement>(null);
   const toggleRef = useRef<HTMLButtonElement>(null);
-  const navItemsRef = useRef<(HTMLAnchorElement | null)[]>([]);
+  const itemRefs = useRef<(HTMLAnchorElement | null)[]>([]);
+  const panelId = useId();
+  const keyboardOn = enableKeyboardNav && variant !== 'sidebar';
 
-
-  // Handle scroll lock on mobile menu open
-  useEffect(() => {
-    if (variant === 'horizontal' && mobileOpen) {
-
-      // Check for reduced motion preference
-      const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-      if (!prefersReducedMotion) {
-        document.documentElement.style.overflow = 'hidden';
-        document.body.style.overflow = 'hidden';
-      }
-
-      const origHtml = document.documentElement.style.overflow;
-      const origBody = document.body.style.overflow;
-      document.documentElement.style.overflow = 'hidden';
-      document.body.style.overflow = 'hidden';
-
-      return () => {
-        document.documentElement.style.overflow = origHtml;
-        document.body.style.overflow = origBody;
-      };
-    }
-    return undefined;
-  }, [mobileOpen, variant]);
-
-
-  // Close menu on route change
-  useEffect(() => {
+  // Close the mobile panel when the route changes. Adjusting state during
+  // render, rather than in an effect, avoids an extra paint with the old panel open.
+  const [prevPathname, setPrevPathname] = useState(pathname);
+  if (pathname !== prevPathname) {
+    setPrevPathname(pathname);
     setMobileOpen(false);
     setFocusedIndex(null);
-  }, [pathname]);
+  }
 
-  // Handle keyboard navigation
+  // Lock page scroll while the mobile panel is open.
+  useEffect(() => {
+    if (variant !== 'horizontal' || !mobileOpen) return;
+    const htmlOverflow = document.documentElement.style.overflow;
+    const bodyOverflow = document.body.style.overflow;
+    document.documentElement.style.overflow = 'hidden';
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.documentElement.style.overflow = htmlOverflow;
+      document.body.style.overflow = bodyOverflow;
+    };
+  }, [mobileOpen, variant]);
+
+  // Close on a press outside the bar and panel.
+  useEffect(() => {
+    if (!mobileOpen) return;
+    function onPointerDown(e: MouseEvent) {
+      if (menuRef.current?.contains(e.target as Node)) return;
+      setMobileOpen(false);
+    }
+    document.addEventListener('mousedown', onPointerDown);
+    return () => document.removeEventListener('mousedown', onPointerDown);
+  }, [mobileOpen]);
+
+  // Move DOM focus to the item the keyboard landed on.
+  useEffect(() => {
+    if (focusedIndex !== null) itemRefs.current[focusedIndex]?.focus();
+  }, [focusedIndex]);
+
   const handleKeyDown = useCallback(
     (e: KeyboardEvent<HTMLDivElement>) => {
-      if (!enableKeyboardNav || variant === 'sidebar') return;
-
+      if (!keyboardOn) return;
+      const last = items.length - 1;
       switch (e.key) {
         case 'Escape':
-          setMobileOpen(false);
-          toggleRef.current?.focus();
+          if (variant === 'horizontal') {
+            setMobileOpen(false);
+            toggleRef.current?.focus();
+          }
           break;
         case 'ArrowDown':
         case 'ArrowRight':
           e.preventDefault();
-          setFocusedIndex((prev) =>
-            prev === null ? 0 : Math.min(prev + 1, items.length - 1)
-          );
+          setFocusedIndex((prev) => (prev === null ? 0 : Math.min(prev + 1, last)));
           break;
         case 'ArrowUp':
         case 'ArrowLeft':
           e.preventDefault();
-          setFocusedIndex((prev) =>
-            prev === null ? items.length - 1 : Math.max(prev - 1, 0)
-          );
+          setFocusedIndex((prev) => (prev === null ? last : Math.max(prev - 1, 0)));
           break;
         case 'Home':
           e.preventDefault();
@@ -104,315 +111,142 @@ export function ResponsiveNav({
           break;
         case 'End':
           e.preventDefault();
-          setFocusedIndex(items.length - 1);
+          setFocusedIndex(last);
           break;
       }
     },
-    [enableKeyboardNav, items.length, variant]
+    [keyboardOn, items.length, variant],
   );
-
-  // Focus management for keyboard navigation
-  useEffect(() => {
-    if (focusedIndex !== null && navItemsRef.current[focusedIndex]) {
-      navItemsRef.current[focusedIndex]?.focus();
-    }
-  }, [focusedIndex]);
-
-  // Handle click outside to close menu
-  useEffect(() => {
-    if (!mobileOpen) return;
-
-    const handleClickOutside = (e: MouseEvent) => {
-      if (
-        menuRef.current &&
-        !menuRef.current.contains(e.target as Node) &&
-        toggleRef.current &&
-        !toggleRef.current.contains(e.target as Node)
-      ) {
-        setMobileOpen(false);
-      }
-    };
-
-    document.addEventListener('mousedown', handleClickOutside);
-    return () => document.removeEventListener('mousedown', handleClickOutside);
-  }, [mobileOpen]);
-
-  const isActive = (href: string) => pathname === href || pathname.startsWith(href + '/');
-
-  const [prevPathname, setPrevPathname] = useState(pathname);
-  if (pathname !== prevPathname) {
-    setPrevPathname(pathname);
-    setMobileOpen(false);
-  }
-
 
   const isActive = (href: string) => isActivePath(pathname, href);
 
-
-  const handleNavClick = useCallback(
-    (href: string) => {
-      onNavigate?.(href);
-      setMobileOpen(false);
-      setFocusedIndex(null);
-    },
-    [onNavigate]
-  );
+  const handleNavClick = (href: string) => {
+    onNavigate?.(href);
+    setMobileOpen(false);
+    setFocusedIndex(null);
+  };
 
   const navContent = (
-    <div
-      className={`responsive-nav-content responsive-nav-${variant}`}
-      onKeyDown={handleKeyDown}
-      role="menubar"
-      aria-label="Navigation"
-    >
+    <div className="responsive-nav-content" onKeyDown={handleKeyDown}>
       {items.map((item, index) => (
         <Link
           key={item.href}
           href={item.href}
           ref={(el) => {
-            navItemsRef.current[index] = el;
+            itemRefs.current[index] = el;
           }}
           className="responsive-nav-item"
           data-active={isActive(item.href) || undefined}
-          onClick={() => handleNavClick(item.href)}
-          role="menuitem"
           aria-current={isActive(item.href) ? 'page' : undefined}
+          onClick={() => handleNavClick(item.href)}
         >
-          {item.icon && <div className="responsive-nav-icon">{item.icon}</div>}
-          <div className="responsive-nav-text">
-            <div className="responsive-nav-label">{item.label}</div>
-            {item.description && (
-              <div className="responsive-nav-description">{item.description}</div>
-            )}
-          </div>
+          {item.icon && <span className="responsive-nav-icon">{item.icon}</span>}
+          <span className="responsive-nav-text">
+            <span className="responsive-nav-label">{item.label}</span>
+            {item.description && <span className="responsive-nav-description">{item.description}</span>}
+          </span>
         </Link>
       ))}
     </div>
   );
 
-  if (variant === 'sidebar') {
-    return (
-      <nav
-        className={`responsive-nav responsive-nav-sidebar ${className || ''}`}
-        ref={menuRef}
-        role="navigation"
-        aria-label="Sidebar navigation"
-      >
-        {navContent}
-        <style>{`
-          .responsive-nav-sidebar {
-            width: 100%;
-          }
-          @media (min-width: 768px) {
-            .responsive-nav-sidebar {
-              width: 240px;
-              position: sticky;
-              top: 64px;
-              height: calc(100vh - 64px);
-              overflow-y: auto;
-              border-right: 1px solid var(--border);
-              padding: 1rem 0;
-            }
-          }
-          .responsive-nav-sidebar .responsive-nav-content {
-            display: flex;
-            flex-direction: column;
-            gap: 0.25rem;
-          }
-          .responsive-nav-sidebar .responsive-nav-item {
-            padding: 0.6rem 1rem;
-            text-decoration: none;
-            color: var(--fg-muted);
-            display: flex;
-            align-items: center;
-            gap: 0.75rem;
-            font-size: 0.875rem;
-            transition: background 0.2s var(--ease-out), color 0.2s var(--ease-out);
-            border-radius: 6px;
-            margin: 0 0.5rem;
-          }
-          .responsive-nav-sidebar .responsive-nav-item:hover,
-          .responsive-nav-sidebar .responsive-nav-item:focus-visible {
-            background: var(--surface-hover);
-            color: var(--fg);
-            outline: none;
-          }
-          .responsive-nav-sidebar .responsive-nav-item[data-active] {
-            background: var(--green-muted);
-            color: var(--green);
-          }
-        `}</style>
-      </nav>
-    );
-  }
+  const label = variant === 'sidebar' ? 'Sidebar navigation' : 'Main navigation';
 
   return (
-
     <nav
-      className={`responsive-nav responsive-nav-${variant} ${className || ''}`}
       ref={menuRef}
       role="navigation"
-      aria-label="Main navigation"
+      aria-label={label}
+      className={`responsive-nav responsive-nav-${variant} ${className || ''}`}
     >
-
-    <nav className={`responsive-nav responsive-nav-${variant} ${className || ''}`}>
-      {variant === 'vertical' && navContent}
-
       {variant === 'horizontal' && (
         <>
-          {navContent}
-          <button
-            ref={toggleRef}
-            className="responsive-nav-toggle"
-            onClick={() => setMobileOpen(!mobileOpen)}
-            aria-expanded={mobileOpen}
-            aria-label="Toggle menu"
-            aria-controls="responsive-nav-menu"
-            type="button"
-          >
-            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden>
-              <path
-                d={
-                  mobileOpen
-                    ? 'M5 5L19 19M19 5L5 19'
-                    : 'M3 6h18M3 12h18M3 18h18'
-                }
-                stroke="currentColor"
-                strokeWidth="2"
-                strokeLinecap="round"
-              />
-            </svg>
-          </button>
-          {mobileOpen && (
-            <div
-              className="responsive-nav-mobile-overlay"
-              onClick={() => setMobileOpen(false)}
-              aria-hidden="true"
-              style={{
-                position: 'fixed',
-                inset: 0,
-                background: 'rgba(0,0,0,0.5)',
-                zIndex: 39,
-              }}
-            />
-          )}
+          <div className="responsive-nav-bar">
+            <button
+              ref={toggleRef}
+              type="button"
+              className="responsive-nav-toggle"
+              aria-label="Menu"
+              aria-expanded={mobileOpen}
+              aria-controls={panelId}
+              onClick={() => setMobileOpen((open) => !open)}
+            >
+              <span className="responsive-nav-toggle-line" />
+              <span className="responsive-nav-toggle-line" />
+              <span className="responsive-nav-toggle-line" />
+            </button>
+          </div>
+          <div className="responsive-nav-spacer" aria-hidden="true" />
         </>
       )}
-
+      <div id={panelId} className="responsive-nav-panel" data-open={mobileOpen || undefined}>
+        {navContent}
+      </div>
       <style>{`
-        .responsive-nav {
-          display: flex;
-          align-items: center;
-          gap: 0.1rem;
-          position: relative;
-        }
-        .responsive-nav-content {
-          display: flex;
-          align-items: center;
-          gap: 0.1rem;
-        }
-        .responsive-nav-item {
-          display: flex;
-          align-items: center;
-          padding: 0.5rem 0.75rem;
-          text-decoration: none;
-          color: var(--fg-muted);
-          font-size: 0.875rem;
-          border-radius: 6px;
-          white-space: nowrap;
-          transition: color 0.2s var(--ease-out), background 0.2s var(--ease-out);
-          gap: 0.5rem;
-        }
-        .responsive-nav-item:hover,
-        .responsive-nav-item:focus-visible {
-          color: var(--fg);
-          background: var(--surface-hover);
-          outline: none;
-        }
-        .responsive-nav-item[data-active] {
-          color: var(--fg);
-          background: var(--surface-hover);
-        }
-        .responsive-nav-icon {
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          width: 20px;
-          height: 20px;
-          flex-shrink: 0;
-        }
-        .responsive-nav-text {
-          display: flex;
-          flex-direction: column;
-          gap: 0.1rem;
-        }
-        .responsive-nav-label {
-          font-weight: 500;
-        }
-        .responsive-nav-description {
-          font-size: 0.75rem;
-          color: var(--fg-dim);
-        }
-        .responsive-nav-toggle {
-          display: none;
-          background: transparent;
-          border: 1px solid var(--border);
-          border-radius: 6px;
-          padding: 0.5rem;
-          cursor: pointer;
-          color: var(--fg);
-          margin-left: 0.5rem;
-          transition: background 0.2s var(--ease-out), border-color 0.2s var(--ease-out);
-        }
-        .responsive-nav-toggle:hover,
-        .responsive-nav-toggle:focus-visible {
-          background: var(--surface-hover);
-          border-color: var(--border-strong);
-          outline: none;
-        }
+        .responsive-nav-toggle-line { transition: transform 200ms ease, opacity 200ms ease; }
+        .responsive-nav-toggle[aria-expanded="true"] .responsive-nav-toggle-line:nth-child(1) { transform: translateY(6px) rotate(45deg); }
+        .responsive-nav-toggle[aria-expanded="true"] .responsive-nav-toggle-line:nth-child(2) { opacity: 0; }
+        .responsive-nav-toggle[aria-expanded="true"] .responsive-nav-toggle-line:nth-child(3) { transform: translateY(-6px) rotate(-45deg); }
 
-        /* ---- Mobile layout (≤ 768px) ---- */
-        @media (max-width: 768px) {
-          .responsive-nav-horizontal .responsive-nav-toggle {
-            display: inline-flex;
-            align-items: center;
-            justify-content: center;
-          }
-          .responsive-nav-horizontal .responsive-nav-content {
-            display: none;
-            position: fixed;
-            top: 64px;
-            left: 0;
-            right: 0;
-            bottom: 0;
-            flex-direction: column;
-            background: var(--bg);
-            padding: 1rem;
-            z-index: 40;
-            overflow-y: auto;
-            overscroll-behavior: contain;
-          }
-          .responsive-nav-horizontal[aria-expanded='true'] .responsive-nav-content {
-            display: flex;
-          }
-          .responsive-nav-horizontal .responsive-nav-item {
-            padding: 1rem;
-            font-size: 1rem;
+        .responsive-nav-horizontal .responsive-nav-bar { display: none; }
+        .responsive-nav-horizontal .responsive-nav-spacer { display: none; }
+        .responsive-nav-horizontal .responsive-nav-panel { display: none; }
+        .responsive-nav-horizontal .responsive-nav-panel[data-open] { display: block; }
+
+        .responsive-nav-horizontal .responsive-nav-item,
+        .responsive-nav-horizontal .responsive-nav-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+        @media (max-width: 767px) {
+          .responsive-nav-horizontal { max-width: 100%; overflow-x: hidden; }
+          .responsive-nav-horizontal .responsive-nav-bar {
+            display: flex; align-items: center; justify-content: flex-end;
+            position: fixed; top: 0; left: 0; right: 0; z-index: 80; height: 56px;
+            padding: 0 1rem; box-sizing: border-box;
+            background: color-mix(in srgb, var(--bg) 85%, transparent);
+            -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px);
             border-bottom: 1px solid var(--border);
-            border-radius: 0;
-            gap: 0.75rem;
           }
-          .responsive-nav-horizontal .responsive-nav-item:last-child {
-            border-bottom: none;
+          .responsive-nav-horizontal .responsive-nav-spacer { display: block; height: 56px; }
+          .responsive-nav-horizontal .responsive-nav-panel[data-open] {
+            position: fixed; top: 56px; left: 0; right: 0; bottom: 0; z-index: 79;
+            background: var(--bg); overflow-y: auto; padding: 0.5rem; box-sizing: border-box;
+          }
+          .responsive-nav-toggle {
+            display: inline-flex; flex-direction: column; justify-content: center; gap: 4px;
+            width: 40px; height: 40px; padding: 0; border: 1px solid var(--border);
+            border-radius: 6px; background: transparent; color: var(--fg); cursor: pointer;
+          }
+          .responsive-nav-toggle-line { display: block; width: 16px; height: 2px; margin: 0 auto; background: currentColor; }
+        }
+
+        @media (min-width: 768px) {
+          .responsive-nav-horizontal .responsive-nav-panel { display: block; }
+          .responsive-nav-horizontal .responsive-nav-content { display: flex; flex-direction: row; gap: 0.25rem; }
+        }
+
+        .responsive-nav-vertical .responsive-nav-content { display: flex; flex-direction: column; gap: 0.25rem; }
+
+        .responsive-nav-sidebar { width: 100%; }
+        .responsive-nav-sidebar .responsive-nav-content { display: flex; flex-direction: column; gap: 0.25rem; }
+        .responsive-nav-sidebar .responsive-nav-item {
+          display: flex; align-items: center; gap: 0.75rem; margin: 0 0.5rem;
+          padding: 0.6rem 1rem; border-radius: 6px; color: var(--fg-muted);
+          font-size: 0.875rem; text-decoration: none;
+          transition: background 0.2s var(--ease-out), color 0.2s var(--ease-out);
+        }
+        .responsive-nav-sidebar .responsive-nav-item:hover,
+        .responsive-nav-sidebar .responsive-nav-item:focus-visible { background: var(--surface-hover); color: var(--fg); outline: none; }
+        .responsive-nav-sidebar .responsive-nav-item[data-active] { background: var(--green-muted); color: var(--green); }
+        @media (min-width: 768px) {
+          .responsive-nav-sidebar {
+            width: 240px; position: sticky; top: 64px; height: calc(100vh - 64px);
+            overflow-y: auto; border-right: 1px solid var(--border); padding: 1rem 0;
           }
         }
 
-        /* Reduced motion support */
         @media (prefers-reduced-motion: reduce) {
-          .responsive-nav-item,
-          .responsive-nav-toggle {
-            transition: none;
-          }
+          .responsive-nav-toggle-line { transition: none; }
+          .responsive-nav-item, .responsive-nav-sidebar .responsive-nav-item { transition: none; }
         }
       `}</style>
     </nav>
