@@ -168,3 +168,91 @@ describe('TabNav markup (route mode)', () => {
     expect(() => renderToStaticMarkup(<TabNav tabs={[]} />)).not.toThrow();
   });
 });
+
+describe('TabNav tab semantics (issue #853)', () => {
+  const tabs = [
+    { href: '/dashboard/overview', label: 'Overview' },
+    { href: '/dashboard/agents', label: 'Agents', badge: 3 },
+    { href: '/dashboard/orders', label: 'Orders' },
+  ];
+
+  it('exposes a labelled tablist with one tab per item', () => {
+    const html = renderToStaticMarkup(<TabNav tabs={tabs} label="Dashboard sections" />);
+    expect(html).toContain('role="tablist"');
+    expect(html).toContain('aria-label="Dashboard sections"');
+    expect(html.match(/role="tab"/g)).toHaveLength(3);
+  });
+
+  it('selects the tab for the current route and only that one', () => {
+    nav.pathname = '/dashboard/agents';
+    const html = renderToStaticMarkup(<TabNav tabs={tabs} />);
+    expect(html.match(/aria-selected="true"/g)).toHaveLength(1);
+    expect(html).toMatch(/aria-selected="true"[^>]*>Agents/);
+  });
+
+  it('puts the selected tab in the tab order and the rest out of it (roving tabindex)', () => {
+    nav.pathname = '/dashboard/orders';
+    const html = renderToStaticMarkup(<TabNav tabs={tabs} />);
+    expect(html.match(/tabindex="0"/g)).toHaveLength(1);
+    expect(html.match(/tabindex="-1"/g)).toHaveLength(2);
+  });
+
+  it('keeps the first tab reachable when no route matches', () => {
+    nav.pathname = '/somewhere-else';
+    const html = renderToStaticMarkup(<TabNav tabs={tabs} />);
+    expect(html.match(/aria-selected="true"/g) ?? []).toHaveLength(0);
+    expect(html.match(/tabindex="0"/g)).toHaveLength(1);
+  });
+
+  it('shows badges on tabs that have a positive count and hides zero counts', () => {
+    const html = renderToStaticMarkup(
+      <TabNav tabs={[{ href: '/a', label: 'A', badge: 0 }, { href: '/b', label: 'B', badge: 7 }]} />,
+    );
+    expect(html).toContain('>7<');
+    expect(html).not.toContain('>0<');
+  });
+});
+
+describe('TabNav sync mode (issue #853)', () => {
+  const tabs = [
+    { value: 'overview', href: '/dashboard/settings', label: 'Overview' },
+    { value: 'billing', href: '/dashboard/settings', label: 'Billing' },
+    { value: 'team', href: '/dashboard/settings', label: 'Team' },
+  ];
+
+  it('renders buttons, not links, so a tab change does not navigate', () => {
+    const html = renderToStaticMarkup(<TabNav tabs={tabs} syncParam="tab" />);
+    expect(html.match(/<button/g)).toHaveLength(3);
+    expect(html).not.toContain('<a ');
+  });
+
+  it('selects the tab named in the query string', () => {
+    nav.search = 'tab=billing';
+    const html = renderToStaticMarkup(<TabNav tabs={tabs} syncParam="tab" />);
+    expect(html).toMatch(/aria-selected="true"[^>]*>Billing/);
+    expect(html.match(/aria-selected="true"/g)).toHaveLength(1);
+  });
+
+  it('falls back to the first tab for a missing or unknown value', () => {
+    nav.search = '';
+    expect(renderToStaticMarkup(<TabNav tabs={tabs} syncParam="tab" />)).toMatch(
+      /aria-selected="true"[^>]*>Overview/,
+    );
+    nav.search = 'tab=nope';
+    expect(renderToStaticMarkup(<TabNav tabs={tabs} syncParam="tab" />)).toMatch(
+      /aria-selected="true"[^>]*>Overview/,
+    );
+  });
+
+  it('matches on value, not on href', () => {
+    nav.search = 'tab=team';
+    const html = renderToStaticMarkup(<TabNav tabs={tabs} syncParam="tab" />);
+    expect(html).toMatch(/aria-selected="true"[^>]*>Team/);
+  });
+
+  it('keeps the other query parameters out of the way of selection', () => {
+    nav.search = 'range=30d&tab=team';
+    const html = renderToStaticMarkup(<TabNav tabs={tabs} syncParam="tab" />);
+    expect(html).toMatch(/aria-selected="true"[^>]*>Team/);
+  });
+});

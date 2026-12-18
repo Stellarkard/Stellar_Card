@@ -13,6 +13,7 @@ import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { isActivePath } from './navigationConfig';
+import { stepIndex } from './navKeyboard';
 
 export interface NavItem {
   href: string;
@@ -87,35 +88,19 @@ export function ResponsiveNav({
   const handleKeyDown = useCallback(
     (e: KeyboardEvent<HTMLDivElement>) => {
       if (!keyboardOn) return;
-      const last = items.length - 1;
-      switch (e.key) {
-        case 'Escape':
-          if (variant === 'horizontal') {
-            setMobileOpen(false);
-            toggleRef.current?.focus();
-          }
-          break;
-        case 'ArrowDown':
-        case 'ArrowRight':
-          e.preventDefault();
-          setFocusedIndex((prev) => (prev === null ? 0 : Math.min(prev + 1, last)));
-          break;
-        case 'ArrowUp':
-        case 'ArrowLeft':
-          e.preventDefault();
-          setFocusedIndex((prev) => (prev === null ? last : Math.max(prev - 1, 0)));
-          break;
-        case 'Home':
-          e.preventDefault();
-          setFocusedIndex(0);
-          break;
-        case 'End':
-          e.preventDefault();
-          setFocusedIndex(last);
-          break;
+      if (e.key === 'Escape') {
+        if (variant === 'horizontal') {
+          setMobileOpen(false);
+          toggleRef.current?.focus();
+        }
+        return;
       }
+      const next = stepIndex(e.key, focusedIndex ?? -1, items.length);
+      if (next === null) return;
+      e.preventDefault();
+      setFocusedIndex(next);
     },
-    [keyboardOn, items.length, variant],
+    [keyboardOn, focusedIndex, items.length, variant],
   );
 
   const isActive = (href: string) => isActivePath(pathname, href);
