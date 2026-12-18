@@ -1109,9 +1109,18 @@ applyMigration(35, () => {
   `);
 });
 
+// Migration 36: per-key permission scopes (#629). NULL means a legacy key
+// that keeps full access; see src/lib/api-key-scopes.js.
+applyMigration(36, () => {
+  const cols = /** @type {any[]} */ (db.prepare(`PRAGMA table_info(api_keys)`).all());
+  if (!cols.some((c) => c.name === 'scopes')) {
+    db.prepare(`ALTER TABLE api_keys ADD COLUMN scopes TEXT`).run();
+  }
+});
+
 // EXPECTED_SCHEMA_VERSION must match the last `applyMigration(N)` call
 // above. Bump it in lock-step with any new migration.
-const EXPECTED_SCHEMA_VERSION = 35;
+const EXPECTED_SCHEMA_VERSION = 36;
 const actualVersion = getSchemaVersion();
 if (actualVersion > EXPECTED_SCHEMA_VERSION) {
   console.error(

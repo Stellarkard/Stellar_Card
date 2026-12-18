@@ -21,6 +21,7 @@ const { requirePermission } = require('../lib/permissions');
 const requirePlatformOwner = require('../middleware/requirePlatformOwner');
 const { recordAuditFromReq, listAudit } = require('../lib/audit');
 const alerts = require('../lib/alerts');
+const { defaultScopes, normalizeScopes } = require('../lib/api-key-scopes');
 const enabledMerchants = require('../lib/enabled-merchants');
 const webhookLog = require('../lib/webhook-log');
 
@@ -432,6 +433,15 @@ router.get('/api-keys', requirePermission('agent:read'), (req, res) => {
 // POST /dashboard/api-keys — create a new agent API key
 router.post('/api-keys', requirePermission('agent:create'), async (req, res) => {
   const { spend_limit_usdc, default_webhook_url, wallet_public_key } = req.body;
+  // Omitted scopes grant every known scope, so existing clients keep working.
+  let scopes = defaultScopes();
+  if (req.body.scopes !== undefined) {
+    const normalized = normalizeScopes(req.body.scopes);
+    if (!normalized.ok) {
+      return res.status(400).json({ error: 'invalid_scopes', message: normalized.message });
+    }
+    scopes = normalized.scopes;
+  }
   // Labels are cosmetic — 100 chars is more than enough for any real
   // agent name, and the cap stops a caller from stuffing the column
   // with a multi-MB blob that then rides along in every dashboard read.
@@ -461,10 +471,10 @@ router.post('/api-keys', requirePermission('agent:create'), async (req, res) => 
     `
     INSERT INTO api_keys
       (id, key_hash, key_prefix, label, spend_limit_usdc, webhook_secret,
-       default_webhook_url, wallet_public_key, dashboard_id)
+       default_webhook_url, wallet_public_key, dashboard_id, scopes)
     VALUES
       (@id, @keyHash, @keyPrefix, @label, @spend_limit_usdc, @webhookSecret,
-       @default_webhook_url, @wallet_public_key, @dashboard_id)
+       @default_webhook_url, @wallet_public_key, @dashboard_id, @scopes)
   `,
   ).run({
     id,
@@ -476,6 +486,7 @@ router.post('/api-keys', requirePermission('agent:create'), async (req, res) => 
     default_webhook_url: default_webhook_url || null,
     wallet_public_key: wallet_public_key || null,
     dashboard_id: req.dashboard.id,
+    scopes: JSON.stringify(scopes),
   });
 
   // Mint a one-time claim code for the agent-facing onboarding flow.
