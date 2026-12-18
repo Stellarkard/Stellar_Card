@@ -27,7 +27,7 @@ const { sendApprovalEmail, sendSpendAlertEmail } = require('../lib/email');
 const { event: bizEvent } = require('../lib/logger');
 const { insertPendingPaymentOrder } = require('../orders/core');
 const { auditLog } = require('../lib/audit');
-const vccClient = require('../vcc/client');
+const vccClient = require('../vcc-client');
 
 const router = Router();
 
