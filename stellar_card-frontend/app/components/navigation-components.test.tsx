@@ -1,420 +1,258 @@
+// Tests for the navigation components (issues #845-#853). Runs in the node
+// project: components render to static markup and the navigation hooks are
+// mocked. Interaction tests that need a DOM are not here; this repo's node
+// project has no DOM environment and no @testing-library/react.
 
-import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
-import { Breadcrumbs } from './Breadcrumbs';
-import { TabNav } from './TabNav';
-import { ResponsiveNav } from './ResponsiveNav';
-import { NavLinks } from './NavLinks';
-import { MobileDrawer } from './MobileDrawer';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { renderToStaticMarkup } from 'react-dom/server';
 
-// Mock Next.js modules
+const nav = vi.hoisted(() => ({ pathname: '/dashboard/overview', search: '' }));
+
 vi.mock('next/navigation', () => ({
-  usePathname: () => '/',
-  useRouter: () => ({
-    push: vi.fn(),
-  }),
+  usePathname: () => nav.pathname,
+  useSearchParams: () => new URLSearchParams(nav.search),
+  useRouter: () => ({ push: () => {}, replace: () => {} }),
 }));
 
-describe('Breadcrumbs', () => {
-  it('renders nothing for root path', () => {
-
-import { describe, it, expect } from 'vitest';
-import { renderToStaticMarkup } from 'react-dom/server';
-import { Breadcrumbs } from './Breadcrumbs';
-import { TabNav } from './TabNav';
 import { ResponsiveNav } from './ResponsiveNav';
 import { MobileDrawer } from './MobileDrawer';
+import { TabNav } from './TabNav';
 
-describe('Breadcrumbs', () => {
-  it('renders without crashing', () => {
+const items = [
+  { href: '/features', label: 'Features', description: 'Explore capabilities' },
+  { href: '/pricing', label: 'Pricing', description: 'Transparent plans' },
+  { href: '/docs', label: 'Docs', description: 'API reference' },
+];
 
-    const el = <Breadcrumbs />;
-    expect(el).toBeDefined();
+beforeEach(() => {
+  nav.pathname = '/dashboard/overview';
+  nav.search = '';
+});
+
+describe('ResponsiveNav markup', () => {
+  it('renders the horizontal variant by default, with a labelled menu toggle', () => {
+    const html = renderToStaticMarkup(<ResponsiveNav items={items} />);
+    expect(html).toContain('responsive-nav-horizontal');
+    expect(html).toContain('aria-label="Menu"');
+    expect(html).toContain('class="responsive-nav-toggle"');
+    expect(html).toContain('aria-expanded="false"');
   });
 
-  it('accepts override labels', () => {
-    const el = <Breadcrumbs overrides={{ agents: { label: 'My Agents' } }} />;
-    expect(el).toBeDefined();
+  it('ties the toggle to the panel it controls', () => {
+    const html = renderToStaticMarkup(<ResponsiveNav items={items} />);
+    const controls = /aria-controls="([^"]+)"/.exec(html)?.[1];
+    expect(controls).toBeTruthy();
+    expect(html).toContain(`id="${controls}"`);
+  });
+
+  it('keeps the mobile panel closed until the toggle opens it', () => {
+    const html = renderToStaticMarkup(<ResponsiveNav items={items} />);
+    // The style block names [data-open] as a selector, so check the rendered attribute.
+    expect(html).not.toContain('responsive-nav-panel" data-open');
+  });
+
+  it('marks the current route with aria-current="page"', () => {
+    nav.pathname = '/pricing';
+    const html = renderToStaticMarkup(<ResponsiveNav items={items} />);
+    expect(html.match(/aria-current="page"/g)).toHaveLength(1);
+    expect(html).toMatch(/aria-current="page"[^>]*>|href="\/pricing"[^>]*aria-current="page"/);
+  });
+
+  it('renders the vertical variant without a mobile toggle', () => {
+    const html = renderToStaticMarkup(<ResponsiveNav items={items} variant="vertical" />);
+    expect(html).toContain('responsive-nav-vertical');
+    expect(html).not.toContain('class="responsive-nav-toggle"');
+  });
+
+  it('renders the sidebar variant without a mobile toggle', () => {
+    const html = renderToStaticMarkup(<ResponsiveNav items={items} variant="sidebar" />);
+    expect(html).toContain('responsive-nav-sidebar');
+    expect(html).toContain('aria-label="Sidebar navigation"');
+    expect(html).not.toContain('class="responsive-nav-toggle"');
+  });
+
+  it('handles an empty item list', () => {
+    const html = renderToStaticMarkup(<ResponsiveNav items={[]} />);
+    expect(html).toContain('responsive-nav-content');
   });
 });
 
-describe('TabNav', () => {
+describe('ResponsiveNav viewport rules (issue #851)', () => {
+  const css = (html: string) => html.slice(html.indexOf('<style>'));
+
+  it('fixes the mobile bar to the top of the viewport with a backdrop blur', () => {
+    const style = css(renderToStaticMarkup(<ResponsiveNav items={items} />));
+    expect(style).toMatch(/@media \(max-width: 767px\)/);
+    expect(style).toMatch(/position: fixed; top: 0; left: 0; right: 0;/);
+    expect(style).toMatch(/backdrop-filter: blur\(10px\)/);
+  });
+
+  it('reserves space under the fixed bar so content is not hidden', () => {
+    const style = css(renderToStaticMarkup(<ResponsiveNav items={items} />));
+    // The bar and the spacer must agree on height, or the bottom of the bar
+    // covers the top of the page.
+    expect(style).toMatch(/height: 56px;\s*padding: 0 1rem;/);
+    expect(style).toMatch(/\.responsive-nav-spacer \{ display: block; height: 56px; \}/);
+  });
+
+  it('switches between mobile and desktop at the same 768px breakpoint', () => {
+    const style = css(renderToStaticMarkup(<ResponsiveNav items={items} />));
+    expect(style).toContain('max-width: 767px');
+    expect(style).toContain('min-width: 768px');
+  });
+
+  it('truncates long labels so a 375px screen does not scroll sideways', () => {
+    const style = css(renderToStaticMarkup(<ResponsiveNav items={items} />));
+    expect(style).toMatch(/\.responsive-nav-horizontal \.responsive-nav-label \{ min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; \}/);
+    expect(style).toMatch(/\.responsive-nav-horizontal \{ max-width: 100%; overflow-x: hidden; \}/);
+  });
+
+  it('animates the hamburger into a close icon and turns that off for reduced motion', () => {
+    const style = css(renderToStaticMarkup(<ResponsiveNav items={items} />));
+    expect(style).toContain('aria-expanded="true"] .responsive-nav-toggle-line:nth-child(1)');
+    expect(style).toContain('@media (prefers-reduced-motion: reduce)');
+  });
+});
+
+describe('MobileDrawer markup (issue #848)', () => {
+  it('renders the dialog and its overlay when open', () => {
+    const html = renderToStaticMarkup(
+      <MobileDrawer open={true} onClose={() => {}}>
+        <div>Sidebar content</div>
+      </MobileDrawer>,
+    );
+    expect(html).toContain('role="dialog"');
+    expect(html).toContain('aria-modal="true"');
+    expect(html).toContain('aria-label="Navigation drawer"');
+    expect(html).toContain('mobile-drawer-overlay');
+    expect(html).toContain('Sidebar content');
+  });
+
+  it('hides the panel and omits the overlay when closed', () => {
+    const html = renderToStaticMarkup(
+      <MobileDrawer open={false} onClose={() => {}}>
+        <div>Sidebar content</div>
+      </MobileDrawer>,
+    );
+    expect(html).toContain('visibility:hidden');
+    expect(html).not.toContain('mobile-drawer-overlay');
+    expect(html).not.toContain('aria-modal="true"');
+  });
+
+  it('uses the ariaLabel prop', () => {
+    const html = renderToStaticMarkup(
+      <MobileDrawer open={true} onClose={() => {}} ariaLabel="Admin menu">
+        <div />
+      </MobileDrawer>,
+    );
+    expect(html).toContain('aria-label="Admin menu"');
+  });
+});
+
+describe('TabNav markup (route mode)', () => {
   const tabs = [
     { href: '/dashboard/overview', label: 'Overview' },
     { href: '/dashboard/agents', label: 'Agents', badge: 3 },
     { href: '/dashboard/orders', label: 'Orders' },
   ];
 
-  it('renders all tabs', () => {
-    const el = <TabNav tabs={tabs} />;
-    expect(el.props.tabs).toHaveLength(3);
+  it('renders every tab label and badge', () => {
+    const html = renderToStaticMarkup(<TabNav tabs={tabs} />);
+    expect(html).toContain('Overview');
+    expect(html).toContain('Agents');
+    expect(html).toContain('Orders');
+    expect(html).toContain('>3<');
   });
 
-  it('supports badge counts', () => {
-    const el = <TabNav tabs={tabs} />;
-    const agentTab = el.props.tabs.find((t: { label: string }) => t.label === 'Agents');
-    expect(agentTab?.badge).toBe(3);
-  });
-
-  it('renders empty tabs array', () => {
-    const el = <TabNav tabs={[]} />;
-    expect(el.props.tabs).toHaveLength(0);
-  });
-
-  it('renders static markup with tab labels and badges', () => {
-    const markup = renderToStaticMarkup(<TabNav tabs={tabs} />);
-    expect(markup).toContain('Overview');
-    expect(markup).toContain('Agents');
-    expect(markup).toContain('Orders');
-    expect(markup).toContain('3');
+  it('renders an empty tab list without crashing', () => {
+    expect(() => renderToStaticMarkup(<TabNav tabs={[]} />)).not.toThrow();
   });
 });
 
-describe('ResponsiveNav', () => {
-  const items = [
-    { href: '/features', label: 'Features', description: 'Explore capabilities' },
-    { href: '/pricing', label: 'Pricing', description: 'Transparent plans' },
-    { href: '/docs', label: 'Docs', description: 'API reference' },
+describe('TabNav tab semantics (issue #853)', () => {
+  const tabs = [
+    { href: '/dashboard/overview', label: 'Overview' },
+    { href: '/dashboard/agents', label: 'Agents', badge: 3 },
+    { href: '/dashboard/orders', label: 'Orders' },
   ];
 
-  it('renders horizontal nav variant by default', () => {
-    const markup = renderToStaticMarkup(<ResponsiveNav items={items} />);
-    expect(markup).toContain('responsive-nav-horizontal');
-    expect(markup).toContain('Features');
-    expect(markup).toContain('Pricing');
-    expect(markup).toContain('Docs');
-    expect(markup).toContain('aria-label="Menu"');
+  it('exposes a labelled tablist with one tab per item', () => {
+    const html = renderToStaticMarkup(<TabNav tabs={tabs} label="Dashboard sections" />);
+    expect(html).toContain('role="tablist"');
+    expect(html).toContain('aria-label="Dashboard sections"');
+    expect(html.match(/role="tab"/g)).toHaveLength(3);
   });
 
-  it('renders sidebar nav variant', () => {
-    const markup = renderToStaticMarkup(<ResponsiveNav items={items} variant="sidebar" />);
-    expect(markup).toContain('responsive-nav-sidebar');
-    expect(markup).toContain('Features');
+  it('selects the tab for the current route and only that one', () => {
+    nav.pathname = '/dashboard/agents';
+    const html = renderToStaticMarkup(<TabNav tabs={tabs} />);
+    expect(html.match(/aria-selected="true"/g)).toHaveLength(1);
+    expect(html).toMatch(/aria-selected="true"[^>]*>Agents/);
   });
 
-  it('renders vertical nav variant', () => {
-    const markup = renderToStaticMarkup(<ResponsiveNav items={items} variant="vertical" />);
-    expect(markup).toContain('responsive-nav-vertical');
-    expect(markup).toContain('Features');
+  it('puts the selected tab in the tab order and the rest out of it (roving tabindex)', () => {
+    nav.pathname = '/dashboard/orders';
+    const html = renderToStaticMarkup(<TabNav tabs={tabs} />);
+    expect(html.match(/tabindex="0"/g)).toHaveLength(1);
+    expect(html.match(/tabindex="-1"/g)).toHaveLength(2);
   });
-});
 
-describe('MobileDrawer', () => {
-  it('renders dialog markup with ARIA tags when open', () => {
-    const markup = renderToStaticMarkup(
-      <MobileDrawer open={true} onClose={() => {}}>
-        <div>Sidebar content</div>
-      </MobileDrawer>
+  it('keeps the first tab reachable when no route matches', () => {
+    nav.pathname = '/somewhere-else';
+    const html = renderToStaticMarkup(<TabNav tabs={tabs} />);
+    expect(html.match(/aria-selected="true"/g) ?? []).toHaveLength(0);
+    expect(html.match(/tabindex="0"/g)).toHaveLength(1);
+  });
+
+  it('shows badges on tabs that have a positive count and hides zero counts', () => {
+    const html = renderToStaticMarkup(
+      <TabNav tabs={[{ href: '/a', label: 'A', badge: 0 }, { href: '/b', label: 'B', badge: 7 }]} />,
     );
-    expect(markup).toContain('role="dialog"');
-    expect(markup).toContain('aria-modal="true"');
-    expect(markup).toContain('aria-label="Navigation drawer"');
-    expect(markup).toContain('Sidebar content');
+    expect(html).toContain('>7<');
+    expect(html).not.toContain('>0<');
   });
 });
 
-describe('ResponsiveNav', () => {
-  const mockItems = [
-    { href: '/pricing', label: 'Pricing' },
-    { href: '/docs', label: 'Docs', description: 'Documentation' },
-    { href: '/about', label: 'About' },
+describe('TabNav sync mode (issue #853)', () => {
+  const tabs = [
+    { value: 'overview', href: '/dashboard/settings', label: 'Overview' },
+    { value: 'billing', href: '/dashboard/settings', label: 'Billing' },
+    { value: 'team', href: '/dashboard/settings', label: 'Team' },
   ];
 
-  describe('horizontal variant', () => {
-    it('renders all navigation items', () => {
-      const { container } = render(
-        <ResponsiveNav items={mockItems} variant="horizontal" />
-      );
-      expect(container).toBeDefined();
-    });
-
-    it('displays toggle button on mobile', () => {
-      const { container } = render(
-        <ResponsiveNav items={mockItems} variant="horizontal" />
-      );
-      const toggleButton = container.querySelector('.responsive-nav-toggle');
-      expect(toggleButton).toBeDefined();
-    });
-
-    it('calls onNavigate callback when item is clicked', () => {
-      const onNavigate = vi.fn();
-      const { container } = render(
-        <ResponsiveNav items={mockItems} variant="horizontal" onNavigate={onNavigate} />
-      );
-      expect(container).toBeDefined();
-    });
-
-    it('closes menu when escape key is pressed', async () => {
-      const user = userEvent.setup();
-      const { container } = render(
-        <ResponsiveNav items={mockItems} variant="horizontal" />
-      );
-      const toggleButton = container.querySelector('.responsive-nav-toggle') as HTMLButtonElement;
-      
-      if (toggleButton) {
-        await user.click(toggleButton);
-        fireEvent.keyDown(container, { key: 'Escape' });
-      }
-      expect(container).toBeDefined();
-    });
-
-    it('navigates with arrow keys', async () => {
-      const { container } = render(
-        <ResponsiveNav items={mockItems} variant="horizontal" enableKeyboardNav={true} />
-      );
-      const navContent = container.querySelector('.responsive-nav-content');
-      
-      if (navContent) {
-        fireEvent.keyDown(navContent, { key: 'ArrowDown' });
-      }
-      expect(container).toBeDefined();
-    });
-
-    it('supports Home and End keyboard navigation', async () => {
-      const { container } = render(
-        <ResponsiveNav items={mockItems} variant="horizontal" enableKeyboardNav={true} />
-      );
-      const navContent = container.querySelector('.responsive-nav-content');
-      
-      if (navContent) {
-        fireEvent.keyDown(navContent, { key: 'Home' });
-        fireEvent.keyDown(navContent, { key: 'End' });
-      }
-      expect(container).toBeDefined();
-    });
-
-    it('disables keyboard navigation when enableKeyboardNav is false', () => {
-      const { container } = render(
-        <ResponsiveNav items={mockItems} variant="horizontal" enableKeyboardNav={false} />
-      );
-      const navContent = container.querySelector('.responsive-nav-content');
-      
-      if (navContent) {
-        fireEvent.keyDown(navContent, { key: 'ArrowDown' });
-      }
-      expect(container).toBeDefined();
-    });
+  it('renders buttons, not links, so a tab change does not navigate', () => {
+    const html = renderToStaticMarkup(<TabNav tabs={tabs} syncParam="tab" />);
+    expect(html.match(/<button/g)).toHaveLength(3);
+    expect(html).not.toContain('<a ');
   });
 
-  describe('vertical variant', () => {
-    it('renders vertical layout', () => {
-      const { container } = render(
-        <ResponsiveNav items={mockItems} variant="vertical" />
-      );
-      expect(container.querySelector('.responsive-nav-vertical')).toBeDefined();
-    });
+  it('selects the tab named in the query string', () => {
+    nav.search = 'tab=billing';
+    const html = renderToStaticMarkup(<TabNav tabs={tabs} syncParam="tab" />);
+    expect(html).toMatch(/aria-selected="true"[^>]*>Billing/);
+    expect(html.match(/aria-selected="true"/g)).toHaveLength(1);
   });
 
-  describe('sidebar variant', () => {
-    it('renders sidebar layout', () => {
-      const { container } = render(
-        <ResponsiveNav items={mockItems} variant="sidebar" />
-      );
-      expect(container.querySelector('.responsive-nav-sidebar')).toBeDefined();
-    });
-
-    it('displays items as a column layout', () => {
-      const { container } = render(
-        <ResponsiveNav items={mockItems} variant="sidebar" />
-      );
-      const content = container.querySelector('.responsive-nav-content');
-      expect(content).toBeDefined();
-    });
-
-    it('ignores keyboard navigation for sidebar variant', async () => {
-      const { container } = render(
-        <ResponsiveNav items={mockItems} variant="sidebar" enableKeyboardNav={true} />
-      );
-      const navContent = container.querySelector('.responsive-nav-content');
-      
-      if (navContent) {
-        fireEvent.keyDown(navContent, { key: 'ArrowDown' });
-      }
-      expect(container).toBeDefined();
-    });
-  });
-
-  describe('accessibility', () => {
-    it('has proper ARIA roles and labels', () => {
-      const { container } = render(
-        <ResponsiveNav items={mockItems} variant="horizontal" />
-      );
-      const nav = container.querySelector('nav[role="navigation"]');
-      expect(nav).toBeDefined();
-    });
-
-    it('sets aria-current for active items', () => {
-      const { container } = render(
-        <ResponsiveNav items={mockItems} variant="horizontal" />
-      );
-      expect(container).toBeDefined();
-    });
-
-    it('has aria-expanded on toggle button', () => {
-      const { container } = render(
-        <ResponsiveNav items={mockItems} variant="horizontal" />
-      );
-      const toggleButton = container.querySelector('[aria-expanded]');
-      expect(toggleButton).toBeDefined();
-    });
-  });
-
-  describe('edge cases', () => {
-    it('handles empty items array', () => {
-      const { container } = render(
-        <ResponsiveNav items={[]} variant="horizontal" />
-      );
-      expect(container).toBeDefined();
-    });
-
-    it('handles items with icons', () => {
-      const itemsWithIcons = [
-        { href: '/home', label: 'Home', icon: <span>🏠</span> },
-      ];
-      const { container } = render(
-        <ResponsiveNav items={itemsWithIcons} variant="horizontal" />
-      );
-      const icon = container.querySelector('.responsive-nav-icon');
-      expect(icon).toBeDefined();
-    });
-
-    it('handles very long labels gracefully', () => {
-      const itemsWithLongLabels = [
-        { href: '/long', label: 'This is a very long navigation label that should wrap' },
-      ];
-      const { container } = render(
-        <ResponsiveNav items={itemsWithLongLabels} variant="horizontal" />
-      );
-      expect(container).toBeDefined();
-    });
-
-    it('respects reduced motion preference', () => {
-      const { container } = render(
-        <ResponsiveNav items={mockItems} variant="horizontal" />
-      );
-      const styles = container.querySelector('style');
-      expect(styles?.textContent).toContain('prefers-reduced-motion');
-    });
-
-    it('closes menu when clicking outside', async () => {
-      const { container } = render(
-        <ResponsiveNav items={mockItems} variant="horizontal" />
-      );
-      
-      const toggleButton = container.querySelector('.responsive-nav-toggle') as HTMLButtonElement;
-      if (toggleButton) {
-        fireEvent.click(toggleButton);
-        fireEvent.mouseDown(document.body);
-      }
-      
-      expect(container).toBeDefined();
-    });
-  });
-});
-
-describe('NavLinks component', () => {
-  it('renders primary navigation links', () => {
-    const { container } = render(<NavLinks />);
-    expect(container).toBeDefined();
-  });
-
-  it('has hamburger menu for mobile', () => {
-    const { container } = render(<NavLinks />);
-    const navToggle = container.querySelector('.nav-toggle');
-    expect(navToggle).toBeDefined();
-  });
-
-  it('toggles menu when clicking hamburger', async () => {
-    const user = userEvent.setup();
-    const { container } = render(<NavLinks />);
-    const navToggle = container.querySelector('.nav-toggle') as HTMLButtonElement;
-    
-    if (navToggle) {
-      await user.click(navToggle);
-      expect(navToggle.getAttribute('aria-expanded')).toBe('true');
-    }
-  });
-
-  it('closes menu on escape key', async () => {
-    const { container } = render(<NavLinks />);
-    fireEvent.keyDown(document, { key: 'Escape' });
-    expect(container).toBeDefined();
-  });
-
-  it('has More dropdown menu', () => {
-    const { container } = render(<NavLinks />);
-    const moreBtn = container.querySelector('.nav-more-btn');
-    expect(moreBtn).toBeDefined();
-  });
-});
-
-describe('MobileDrawer component', () => {
-  it('renders nothing when closed', () => {
-    const { container } = render(
-      <MobileDrawer open={false} onClose={() => {}}>
-        <div>Content</div>
-      </MobileDrawer>
+  it('falls back to the first tab for a missing or unknown value', () => {
+    nav.search = '';
+    expect(renderToStaticMarkup(<TabNav tabs={tabs} syncParam="tab" />)).toMatch(
+      /aria-selected="true"[^>]*>Overview/,
     );
-    const drawer = container.querySelector('.mobile-drawer');
-    expect(drawer).toBeDefined();
+    nav.search = 'tab=nope';
+    expect(renderToStaticMarkup(<TabNav tabs={tabs} syncParam="tab" />)).toMatch(
+      /aria-selected="true"[^>]*>Overview/,
+    );
   });
 
-  it('shows overlay when open', () => {
-    const { container } = render(
-      <MobileDrawer open={true} onClose={() => {}}>
-        <div>Content</div>
-      </MobileDrawer>
-    );
-    const overlay = container.querySelector('.mobile-drawer-overlay');
-    expect(overlay).toBeDefined();
+  it('matches on value, not on href', () => {
+    nav.search = 'tab=team';
+    const html = renderToStaticMarkup(<TabNav tabs={tabs} syncParam="tab" />);
+    expect(html).toMatch(/aria-selected="true"[^>]*>Team/);
   });
 
-  it('calls onClose when overlay is clicked', async () => {
-    const onClose = vi.fn();
-    const { container } = render(
-      <MobileDrawer open={true} onClose={onClose}>
-        <div>Content</div>
-      </MobileDrawer>
-    );
-    const overlay = container.querySelector('.mobile-drawer-overlay') as HTMLDivElement;
-    if (overlay) {
-      fireEvent.click(overlay);
-    }
-    expect(onClose).toHaveBeenCalled();
-  });
-
-  it('closes when escape key is pressed', () => {
-    const onClose = vi.fn();
-    const { container } = render(
-      <MobileDrawer open={true} onClose={onClose}>
-        <div>Content</div>
-      </MobileDrawer>
-    );
-    fireEvent.keyDown(document, { key: 'Escape' });
-    expect(onClose).toHaveBeenCalled();
-  });
-
-  it('locks page scroll when open', () => {
-    const { container } = render(
-      <MobileDrawer open={true} onClose={() => {}}>
-        <div>Content</div>
-      </MobileDrawer>
-    );
-    expect(document.documentElement.style.overflow).toBe('hidden');
-  });
-
-  it('restores page scroll when closed', () => {
-    const { rerender } = render(
-      <MobileDrawer open={true} onClose={() => {}}>
-        <div>Content</div>
-      </MobileDrawer>
-    );
-    rerender(
-      <MobileDrawer open={false} onClose={() => {}}>
-        <div>Content</div>
-      </MobileDrawer>
-    );
-    expect(document.documentElement.style.overflow).toBe('');
+  it('keeps the other query parameters out of the way of selection', () => {
+    nav.search = 'range=30d&tab=team';
+    const html = renderToStaticMarkup(<TabNav tabs={tabs} syncParam="tab" />);
+    expect(html).toMatch(/aria-selected="true"[^>]*>Team/);
   });
 });

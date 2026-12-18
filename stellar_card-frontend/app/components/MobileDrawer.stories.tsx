@@ -146,3 +146,16 @@ export const Closed: Story = {
 export const Interactive: Story = {
   render: () => <DrawerDemo />,
 };
+
+/** Touch demo. Open the drawer on a touch screen and swipe left to close it. */
+export const SwipeToDismiss: Story = {
+  render: () => <DrawerDemo />,
+  parameters: {
+    docs: {
+      description: {
+        story:
+          'On a touch screen, swipe the panel left to close it. A drag of more than 60px closes it, and a shorter fast flick also closes it. The panel follows the finger while you drag.',
+      },
+    },
+  },
+};
