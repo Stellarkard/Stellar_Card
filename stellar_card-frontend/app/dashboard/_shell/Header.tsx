@@ -5,11 +5,11 @@
 
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useDashboard } from '../_lib/DashboardProvider';
-import { applyTheme, loadTheme, saveTheme, type Theme } from '../_ui/theme';
+import { ThemeToggle } from '../../components/ThemeToggle';
 import { logout } from '../_lib/api';
 import { GlobalSearch } from './GlobalSearch';
 
@@ -33,29 +33,8 @@ function SvgIcon({ d, size = 16 }: { d: string; size?: number }) {
 export function Header({ onMenuToggle }: { onMenuToggle?: () => void }) {
   const { user, info, approvals } = useDashboard();
   const router = useRouter();
-  const [theme, setTheme] = useState<Theme>(() => {
-    if (typeof window !== 'undefined') return loadTheme();
-    return 'dark';
-  });
   const [avatarOpen, setAvatarOpen] = useState(false);
   const [bellOpen, setBellOpen] = useState(false);
-
-  // Apply initial theme on mount, listen for system change in system mode.
-  useEffect(() => {
-    applyTheme(theme);
-    if (theme !== 'system') return;
-    const mq = window.matchMedia('(prefers-color-scheme: light)');
-    const handler = () => applyTheme('system');
-    mq.addEventListener('change', handler);
-    return () => mq.removeEventListener('change', handler);
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
-
-  function cycleTheme() {
-    const next: Theme = theme === 'dark' ? 'light' : theme === 'light' ? 'system' : 'dark';
-    setTheme(next);
-    saveTheme(next);
-    applyTheme(next);
-  }
 
   async function handleLogout() {
     await logout();
@@ -150,36 +129,7 @@ export function Header({ onMenuToggle }: { onMenuToggle?: () => void }) {
         {systemHealthy ? 'Live' : 'Frozen'}
       </div>
 
-      {/* Theme toggle — hidden on iPhone-SE-class viewports to make
-          room for the live pill, bell, and avatar. Theme preference
-          persists in localStorage so users only need to set it once. */}
-      <button
-        onClick={cycleTheme}
-        title={`Theme: ${theme}`}
-        aria-label={`Switch theme (current: ${theme})`}
-        className="dashboard-header-theme"
-        style={{
-          width: 32,
-          height: 32,
-          display: 'inline-flex',
-          alignItems: 'center',
-          justifyContent: 'center',
-          background: 'transparent',
-          border: '1px solid var(--border)',
-          borderRadius: 6,
-          color: 'var(--fg-muted)',
-          cursor: 'pointer',
-          flexShrink: 0,
-        }}
-      >
-        {theme === 'light' ? (
-          <SvgIcon d="M12 17a5 5 0 1 0 0-10 5 5 0 0 0 0 10zM12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42" />
-        ) : theme === 'dark' ? (
-          <SvgIcon d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
-        ) : (
-          <SvgIcon d="M12 3v18M3 12h18" />
-        )}
-      </button>
+      <ThemeToggle className="dashboard-header-theme" />
 
       {/* Notifications bell */}
       <div style={{ position: 'relative', flexShrink: 0 }}>
