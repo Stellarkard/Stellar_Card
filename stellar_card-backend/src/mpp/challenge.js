@@ -29,7 +29,6 @@ const CHALLENGE_TTL_MS = (() => {
 // removed on purge; redeemed rows are dropped from the index too.
 /** @type {Map<string, { createdAt: number, expiresAt: number }>} */
 const activeChallenges = new Map();
-=======
 
 // ── Request validation ───────────────────────────────────────────────────
 // Rejects malformed challenge requests before any row is written. Error
