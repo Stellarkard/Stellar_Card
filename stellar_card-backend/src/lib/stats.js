@@ -217,12 +217,10 @@ function computeDailyStats(date) {
     total_fees: fees.toFixed(6),
   };
 
-  db
-    .prepare(
-      `INSERT OR REPLACE INTO daily_stats (date, total_orders, total_volume, total_fees, computed_at)
+  db.prepare(
+    `INSERT OR REPLACE INTO daily_stats (date, total_orders, total_volume, total_fees, computed_at)
        VALUES (?, ?, ?, ?, datetime('now'))`,
-    )
-    .run(result.date, result.total_orders, result.total_volume, result.total_fees);
+  ).run(result.date, result.total_orders, result.total_volume, result.total_fees);
 
   return result;
 }
@@ -239,4 +237,42 @@ function getDailyStats(limit = 30) {
   );
 }
 
-module.exports = { getOrderStats, computeDailyStats, getDailyStats };
+// In-memory merchant configuration LRU cache metrics (#602).
+const _merchantCacheMetrics = {
+  hits: 0,
+  misses: 0,
+};
+
+function recordMerchantCacheHit() {
+  _merchantCacheMetrics.hits += 1;
+}
+
+function recordMerchantCacheMiss() {
+  _merchantCacheMetrics.misses += 1;
+}
+
+function getMerchantCacheStats() {
+  const { hits, misses } = _merchantCacheMetrics;
+  const total = hits + misses;
+  return {
+    hits,
+    misses,
+    total,
+    hit_rate: total === 0 ? 0 : Number((hits / total).toFixed(4)),
+  };
+}
+
+function resetMerchantCacheStats() {
+  _merchantCacheMetrics.hits = 0;
+  _merchantCacheMetrics.misses = 0;
+}
+
+module.exports = {
+  getOrderStats,
+  computeDailyStats,
+  getDailyStats,
+  recordMerchantCacheHit,
+  recordMerchantCacheMiss,
+  getMerchantCacheStats,
+  resetMerchantCacheStats,
+};

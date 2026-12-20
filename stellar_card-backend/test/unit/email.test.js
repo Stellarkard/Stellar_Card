@@ -329,3 +329,168 @@ describe('email — F3 rejected-recipient validation', () => {
     }
   });
 });
+
+// ── Fulfillment email templates, providers & async retry queue (#606) ─
+
+describe('email — fulfillment receipts, PAN/CVV guard, providers & retry queue (#606)', () => {
+  it('renders responsive HTML receipt with secure claim link and never PAN/CVV', () => {
+    const email = freshEmailModule();
+    const rendered = email.renderCardFulfillmentEmail({
+      orderId: 'ord_test_123',
+      merchantName: 'Visa eReward Card',
+      amountUsd: '50.00',
+      claimUrl: 'https://stellar_card.com/claim/tok_abc123',
+    });
+
+    assert.match(rendered.subject, /50\.00/);
+    assert.match(rendered.html, /<!DOCTYPE html>/i);
+    assert.match(rendered.html, /https:\/\/stellar_card\.com\/claim\/tok_abc123/);
+    assert.match(rendered.html, /never sent by email/i);
+    assert.match(rendered.text, /https:\/\/stellar_card\.com\/claim\/tok_abc123/);
+  });
+
+  it('rejects any attempt to include plaintext PAN or CVV in email content', () => {
+    const email = freshEmailModule();
+    assert.throws(
+      () => email.assertNoSensitiveCardData('Card number: 4111 1111 1111 1111'),
+      /sensitive card details/i,
+    );
+    assert.throws(
+      () => email.assertNoSensitiveCardData('Your CVV: 123'),
+      /sensitive card details/i,
+    );
+    assert.throws(
+      () =>
+        email.renderCardFulfillmentEmail({
+          orderId: 'ord_1',
+          merchantName: 'Card 4111111111111111',
+          amountUsd: '25.00',
+          claimUrl: 'https://stellar_card.com/claim/tok_1',
+        }),
+      /sensitive card details/i,
+    );
+  });
+
+  it('dispatches fulfillment receipt via mocked SMTP transporter', async () => {
+    const email = freshEmailModule();
+    const sent = [];
+    const mockTransporter = {
+      async sendMail(opts) {
+        sent.push(opts);
+        return { messageId: 'msg-1', rejected: [] };
+      },
+    };
+
+    await email.sendCardFulfillmentEmail(
+      {
+        to: 'customer@example.com',
+        orderId: 'ord_smtp_1',
+        merchantName: 'Visa eReward',
+        amountUsd: '100.00',
+        claimUrl: 'https://stellar_card.com/claim/tok_smtp',
+      },
+      { provider: 'smtp', transporter: mockTransporter },
+    );
+
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].to, 'customer@example.com');
+    assert.match(sent[0].html, /tok_smtp/);
+  });
+
+  it('supports SendGrid and Postmark provider APIs', async () => {
+    const email = freshEmailModule();
+    const calls = [];
+    const mockFetch = async (url, init) => {
+      calls.push({ url: String(url), headers: init.headers, body: JSON.parse(init.body) });
+      return { ok: true, status: 202 };
+    };
+
+    await email.sendCardFulfillmentEmail(
+      {
+        to: 'sg@example.com',
+        orderId: 'ord_sg_1',
+        amountUsd: '20.00',
+        claimUrl: 'https://stellar_card.com/claim/tok_sg',
+      },
+      { provider: 'sendgrid', sendgridApiKey: 'SG.test-key', fetch: mockFetch },
+    );
+
+    await email.sendCardFulfillmentEmail(
+      {
+        to: 'pm@example.com',
+        orderId: 'ord_pm_1',
+        amountUsd: '30.00',
+        claimUrl: 'https://stellar_card.com/claim/tok_pm',
+      },
+      { provider: 'postmark', postmarkToken: 'pm-token', fetch: mockFetch },
+    );
+
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].url, 'https://api.sendgrid.com/v3/mail/send');
+    assert.equal(calls[1].url, 'https://api.postmarkapp.com/email');
+  });
+
+  it('retries transient SMTP failures and succeeds on retry', async () => {
+    const email = freshEmailModule();
+    let attempts = 0;
+    const queue = new email.EmailNotificationQueue({
+      maxRetries: 2,
+      retryDelayMs: 1,
+      sleep: async () => {},
+      sender: async () => {
+        attempts += 1;
+        if (attempts < 2) throw new Error('SMTP temporary 421 error');
+        return { messageId: 'ok' };
+      },
+    });
+
+    queue.enqueue({
+      to: 'retry@example.com',
+      orderId: 'ord_retry_1',
+      amountUsd: '15.00',
+      claimUrl: 'https://stellar_card.com/claim/tok_retry',
+    });
+    await queue.drain();
+
+    assert.equal(attempts, 2);
+    assert.deepEqual(queue.getStats(), { pending: 0, sent: 1, failed: 0 });
+  });
+
+  it('tracks permanent failures after maxRetries and hooks into fulfillment.js', async () => {
+    const email = freshEmailModule();
+    const { notifyCustomerCardFulfilled } = require('../../src/fulfillment');
+    const queue = new email.EmailNotificationQueue({
+      maxRetries: 2,
+      retryDelayMs: 0,
+      sender: async () => {
+        throw new Error('SMTP connection refused');
+      },
+    });
+
+    assert.equal(
+      notifyCustomerCardFulfilled(
+        { orderId: 'ord_skip', amountUsd: '10.00', claimUrl: 'https://stellar_card.com/claim/x' },
+        { queue },
+      ),
+      null,
+    );
+
+    const jobId = notifyCustomerCardFulfilled(
+      {
+        to: 'fail@example.com',
+        orderId: 'ord_fail_1',
+        amountUsd: '45.00',
+        claimUrl: 'https://stellar_card.com/claim/tok_fail',
+      },
+      { queue },
+    );
+    assert.ok(jobId);
+    await queue.drain();
+
+    assert.deepEqual(queue.getStats(), { pending: 0, sent: 0, failed: 1 });
+    const failed = queue.getFailed();
+    assert.equal(failed[0].orderId, 'ord_fail_1');
+    assert.equal(failed[0].attempts, 3);
+    assert.match(failed[0].error, /SMTP connection refused/);
+  });
+});

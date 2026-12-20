@@ -20,6 +20,8 @@ const { Router } = require('express');
 const requireAuth = require('../middleware/requireAuth');
 const requirePlatformOwner = require('../middleware/requirePlatformOwner');
 const { normalizeCardBrand } = require('../lib/normalize-card');
+const { invalidateMerchantCache, getMerchantCacheSize } = require('../lib/enabled-merchants');
+const { getMerchantCacheStats } = require('../lib/stats');
 const { asyncHandler } = require('../middleware/async-handler');
 
 const router = Router();
@@ -866,5 +868,17 @@ router.get('/margins', asyncHandler(async (req, res, next) => {
     orders: enriched,
   });
 }));
+
+// POST /platform/merchants/cache/invalidate — manually clear merchant config LRU cache (#602).
+router.post('/merchants/cache/invalidate', (req, res) => {
+  const merchantId =
+    req.body && typeof req.body.merchantId === 'string' ? req.body.merchantId.trim() : undefined;
+  invalidateMerchantCache(merchantId || undefined);
+  res.json({
+    invalidated: merchantId || 'all',
+    cache_size: getMerchantCacheSize(),
+    cache_stats: getMerchantCacheStats(),
+  });
+});
 
 module.exports = router;
