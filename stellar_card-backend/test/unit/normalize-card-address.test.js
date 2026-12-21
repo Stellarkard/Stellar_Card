@@ -211,6 +211,39 @@ describe('normalizeCardholderAddress — invalid country', () => {
   });
 });
 
+describe('normalizeCardholderAddress — PO Box policy', () => {
+  it('allows a PO Box when no issuing policy restricts it', () => {
+    const result = normalizeCardholderAddress({
+      street: 'P.O. Box 123',
+      city: 'Denver',
+      state: 'CO',
+      postalCode: '80201',
+      country: 'US',
+    });
+    assert.equal(result.street, 'P.O. Box 123');
+  });
+
+  it('rejects a PO Box when issuing policy disallows it', () => {
+    assert.throws(
+      () =>
+        normalizeCardholderAddress(
+          {
+            street: 'PO Box 123',
+            city: 'Denver',
+            state: 'CO',
+            postalCode: '80201',
+            country: 'US',
+          },
+          { issuingPolicy: { allowPoBox: false } },
+        ),
+      (err) => {
+        assert.ok(err.invalidFields.includes('street'));
+        return true;
+      },
+    );
+  });
+});
+
 describe('normalizeCardholderAddress — invalid US postal codes', () => {
   it('throws on a 4-digit US ZIP', () => {
     assert.throws(

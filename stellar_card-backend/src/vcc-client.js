@@ -6,6 +6,7 @@
 const crypto = require('crypto');
 const db = require('./db');
 const { event: bizEvent } = require('./lib/logger');
+const { normalizeCardholderAddress } = require('./lib/normalize-card');
 
 const VCC_API_BASE = process.env.VCC_API_BASE;
 
@@ -759,6 +760,7 @@ function verifyVccSignature(
 }
 
 module.exports = {
+  normalizeBillingAddress: normalizeCardholderAddress,
   getInvoice,
   notifyPaid,
   getVccJobStatus,

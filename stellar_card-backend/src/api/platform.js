@@ -19,6 +19,7 @@ const { Router } = require('express');
 /** @type {any} */ const db = require('../db');
 const requireAuth = require('../middleware/requireAuth');
 const requirePlatformOwner = require('../middleware/requirePlatformOwner');
+const requirePlatformPermission = requirePlatformOwner.requirePlatformPermission;
 const { normalizeCardBrand } = require('../lib/normalize-card');
 const { asyncHandler } = require('../middleware/async-handler');
 
@@ -101,7 +102,7 @@ async function fetchTreasuryBalance() {
 
 // ── GET /overview ─────────────────────────────────────────────────────────────
 // KPI cockpit. Everything you want on the first page you land on.
-router.get('/overview', asyncHandler(async (req, res, next) => {
+router.get('/overview', requirePlatformPermission('CARDS_READ'), asyncHandler(async (req, res, next) => {
   const since24h = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
 
   const counts = {
@@ -230,7 +231,7 @@ router.get('/overview', asyncHandler(async (req, res, next) => {
 // ── GET /orders ───────────────────────────────────────────────────────────────
 // Cross-tenant orders list. Joined with api_keys → dashboards → users so
 // each row carries its owning agent label + dashboard name + owner email.
-router.get('/orders', (req, res) => {
+router.get('/orders', requirePlatformPermission('CARDS_READ'), (req, res) => {
   const { status, dashboard_id, api_key_id } = /** @type {any} */ (req.query);
   const limit = capLimit(req.query.limit, 100, 500);
 
@@ -295,7 +296,7 @@ router.get('/orders', (req, res) => {
 
 // ── GET /agents ───────────────────────────────────────────────────────────────
 // Every api_key across every dashboard, with owner info and lifetime stats.
-router.get('/agents', (req, res) => {
+router.get('/agents', requirePlatformPermission('CARDS_READ'), (req, res) => {
   const { deriveAgentState, batchDeliveredCounts } = require('../lib/agent-state');
   const rows = /** @type {any[]} */ (
     db
@@ -332,7 +333,7 @@ router.get('/agents', (req, res) => {
 });
 
 // ── GET /users ────────────────────────────────────────────────────────────────
-router.get('/users', (req, res) => {
+router.get('/users', requirePlatformPermission('SETTINGS_WRITE'), (req, res) => {
   const rows = /** @type {any[]} */ (
     db
       .prepare(
@@ -355,7 +356,7 @@ router.get('/users', (req, res) => {
 });
 
 // ── GET /dashboards ───────────────────────────────────────────────────────────
-router.get('/dashboards', (req, res) => {
+router.get('/dashboards', requirePlatformPermission('SETTINGS_WRITE'), (req, res) => {
   const since24h = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
   const rows = /** @type {any[]} */ (
     db
@@ -384,7 +385,7 @@ router.get('/dashboards', (req, res) => {
 
 // ── GET /treasury ─────────────────────────────────────────────────────────────
 // Live Horizon balance + recent 20 outflows from the treasury account.
-router.get('/treasury', async (req, res) => {
+router.get('/treasury', requirePlatformPermission('TREASURY_TRANSFER'), async (req, res) => {
   const balance = await fetchTreasuryBalance();
   const outflows = /** @type {any[]} */ ([]);
   if (balance.public_key) {
@@ -422,7 +423,7 @@ router.get('/treasury', async (req, res) => {
 
 // ── GET /webhooks ─────────────────────────────────────────────────────────────
 // Cross-tenant webhook delivery log with recent pending queue state.
-router.get('/webhooks', (req, res) => {
+router.get('/webhooks', requirePlatformPermission('AUDIT_READ'), (req, res) => {
   const limit = capLimit(req.query.limit, 100, 500);
   const deliveries = /** @type {any[]} */ (
     db
@@ -457,7 +458,7 @@ router.get('/webhooks', (req, res) => {
 });
 
 // ── GET /approvals ────────────────────────────────────────────────────────────
-router.get('/approvals', (req, res) => {
+router.get('/approvals', requirePlatformPermission('TREASURY_TRANSFER'), (req, res) => {
   const rows = /** @type {any[]} */ (
     db
       .prepare(
@@ -486,7 +487,7 @@ router.get('/approvals', (req, res) => {
 // Explicit column list (not SELECT *) so a future migration that adds
 // a sensitive column to unmatched_payments doesn't automatically leak
 // it through this read endpoint.
-router.get('/unmatched-payments', (req, res) => {
+router.get('/unmatched-payments', requirePlatformPermission('TREASURY_TRANSFER'), (req, res) => {
   const rows = /** @type {any[]} */ (
     db
       .prepare(
@@ -501,7 +502,7 @@ router.get('/unmatched-payments', (req, res) => {
 });
 
 // ── GET /policy-decisions ─────────────────────────────────────────────────────
-router.get('/policy-decisions', (req, res) => {
+router.get('/policy-decisions', requirePlatformPermission('AUDIT_READ'), (req, res) => {
   const limit = capLimit(req.query.limit, 100, 500);
   const rows = /** @type {any[]} */ (
     db
@@ -535,7 +536,7 @@ router.get('/policy-decisions', (req, res) => {
 // the shape. safeParse falls back to the raw string on a JSON parse
 // failure — preserves forward-compatibility with any legacy or
 // hand-written audit rows that aren't strict JSON.
-router.get('/audit', (req, res) => {
+router.get('/audit', requirePlatformPermission('AUDIT_READ'), (req, res) => {
   const limit = capLimit(req.query.limit, 100, 500);
   const rows = /** @type {any[]} */ (
     db
@@ -572,7 +573,7 @@ function safeParseJson(s) {
 // ── GET /health ───────────────────────────────────────────────────────────────
 // Platform health snapshot — watcher, dead letter, circuit breaker, recent
 // stellar poll errors, webhook backlog.
-router.get('/health', (req, res) => {
+router.get('/health', requirePlatformPermission('AUDIT_READ'), (req, res) => {
   const since24h = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
 
   const lastLedger = sysStateInt('stellar_start_ledger') || null;
@@ -681,7 +682,7 @@ router.get('/health', (req, res) => {
 //   table with dashboard_id='system' sentinel, matching the pattern
 //   from the card-reveal fix. Ops querying audit_log for platform
 //   events no longer has to join two tables.
-router.post('/unfreeze', (req, res) => {
+router.post('/unfreeze', requirePlatformPermission('SETTINGS_WRITE'), (req, res) => {
   const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 1000) : '';
   if (reason.length < 10) {
     return res.status(400).json({
@@ -768,7 +769,7 @@ router.post('/unfreeze', (req, res) => {
 //
 // Platform owner only — margin data is operator-sensitive.
 
-router.get('/margins', asyncHandler(async (req, res, next) => {
+router.get('/margins', requirePlatformPermission('TREASURY_TRANSFER'), asyncHandler(async (req, res, next) => {
   const limitRaw = parseInt(/** @type {string} */ (req.query.limit) || '200', 10);
   const limit = Math.min(Math.max(1, Number.isFinite(limitRaw) ? limitRaw : 200), 1000);
 
