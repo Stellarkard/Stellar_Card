@@ -524,6 +524,32 @@ html[data-sidebar='collapsed'] .dashboard-sidebar[data-collapsible='true'] .side
   }
 }
 
+/* ── Order status change pulse (#859) ─────────────────────────────────
+   A short ring that fades out, drawn with box-shadow so it never changes
+   layout. Reduced-motion users get no animation. */
+
+@keyframes order-status-flash {
+  0% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--green) 55%, transparent);
+  }
+  70% {
+    box-shadow: 0 0 0 7px color-mix(in srgb, var(--green) 0%, transparent);
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+.order-status-flash {
+  display: inline-flex;
+  border-radius: 4px;
+  animation: order-status-flash 1.4s ease-out 1;
+}
+@media (prefers-reduced-motion: reduce) {
+  .order-status-flash {
+    animation: none;
+  }
+}
+
 /* ── Dashboard responsive (unchanged from before) ─────────────────── */
 
 @media (max-width: 640px) {

@@ -31,6 +31,8 @@ import {
   type SortColumn,
   type SortOrder,
 } from './sort';
+import { useLiveOrders } from './useLiveOrders';
+import { LiveIndicator } from './LiveIndicator';
 import { OrdersSearchInput } from './OrdersSearchInput';
 import { Highlight } from './Highlight';
 import { ExportMenu } from './ExportMenu';
@@ -54,7 +56,10 @@ const SORT_LABELS: Record<SortColumn, string> = {
 };
 
 function OrdersPageInner() {
-  const { orders, agents } = useDashboard();
+  const { agents } = useDashboard();
+  // Orders with live status changes applied (#859), plus the connection
+  // state and which badges should pulse.
+  const { orders, connection, flashes } = useLiveOrders();
   const router = useRouter();
   const pathname = usePathname();
   const searchParams = useSearchParams();
@@ -175,7 +180,10 @@ function OrdersPageInner() {
         title="Orders"
         subtitle={`${orders.length} total — ${counts.in_flight} in flight, ${counts.failed_today} failed today`}
         actions={
-          <ExportMenu count={filtered.length} onExport={handleExport} />
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
+            <LiveIndicator state={connection} />
+            <ExportMenu count={filtered.length} onExport={handleExport} />
+          </div>
         }
       />
 
@@ -331,7 +339,7 @@ function OrdersPageInner() {
                     {o.payment_asset}
                   </td>
                   <td>
-                    <OrderStatusPill status={o.status} />
+                    <OrderStatusPill status={o.status} flashKey={flashes[o.id]} />
                   </td>
                   <td style={{ color: 'var(--fg-dim)', fontSize: '0.72rem' }}>
                     {timeAgo(o.created_at)}
@@ -401,7 +409,8 @@ function OrdersPageInner() {
 
       {selected && (
         <OrderDrawer
-          order={selected}
+          // Show the live row, not the snapshot taken when it was clicked.
+          order={orders.find((o) => o.id === selected.id) ?? selected}
           agentLabel={agents.find((a) => a.id === selected.api_key_id)?.label || null}
           onClose={() => setSelected(null)}
         />
