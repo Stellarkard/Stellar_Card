@@ -33,6 +33,8 @@ import {
 } from './sort';
 import { OrdersSearchInput } from './OrdersSearchInput';
 import { Highlight } from './Highlight';
+import { ExportMenu } from './ExportMenu';
+import { buildExport, downloadExport, type ExportFormat } from './export';
 import {
   SEARCH_FIELD_LABELS,
   matchedFields,
@@ -150,11 +152,31 @@ function OrdersPageInner() {
     };
   }, [orders, now]);
 
+  // Exports exactly what the table is filtered to, across all pages (#856).
+  const handleExport = useCallback(
+    (format: ExportFormat) => {
+      try {
+        const built = buildExport(filtered, format);
+        downloadExport(built);
+        push(
+          `Exported ${built.count} order${built.count === 1 ? '' : 's'} as ${format.toUpperCase()}`,
+          'success',
+        );
+      } catch {
+        push('Export failed. Please try again.', 'error');
+      }
+    },
+    [filtered, push],
+  );
+
   return (
     <PageContainer>
       <PageHeader
         title="Orders"
         subtitle={`${orders.length} total — ${counts.in_flight} in flight, ${counts.failed_today} failed today`}
+        actions={
+          <ExportMenu count={filtered.length} onExport={handleExport} />
+        }
       />
 
       <div style={{ display: 'flex', gap: '0.75rem', alignItems: 'center', flexWrap: 'wrap' }}>
