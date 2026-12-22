@@ -4,11 +4,10 @@
 
 'use client';
 
-import { useCallback, useMemo, useState, Suspense } from 'react';
+import { useCallback, useEffect, useMemo, useState, Suspense } from 'react';
 import { useRouter, usePathname, useSearchParams } from 'next/navigation';
 import { useDashboard } from '../_lib/DashboardProvider';
 import { Card } from '../_ui/Card';
-import { Input } from '../_ui/Input';
 import { Button } from '../_ui/Button';
 import { Modal } from '../_ui/Modal';
 import { Drawer } from '../_ui/Drawer';
@@ -22,6 +21,7 @@ import { CopyButton } from '../../components/CopyButton';
 import { formatUsd, parseTimestamp, timeAgo } from '../_lib/format';
 import { IN_FLIGHT_ORDER_STATUSES } from '../_lib/constants';
 import { retryOrderFulfillment } from '../_lib/api';
+import { useDebouncedSearch } from '../_lib/useDebouncedSearch';
 import type { Order } from '../_lib/types';
 import {
   isValidSortColumn,
@@ -31,6 +31,15 @@ import {
   type SortColumn,
   type SortOrder,
 } from './sort';
+import { OrdersSearchInput } from './OrdersSearchInput';
+import { Highlight } from './Highlight';
+import {
+  SEARCH_FIELD_LABELS,
+  matchedFields,
+  normalizeQuery,
+  orderMatchesQuery,
+  snippetAround,
+} from './search';
 
 type Preset = 'all' | 'failed_today' | 'in_flight' | 'delivered_7d' | 'refunded';
 
@@ -49,7 +58,9 @@ function OrdersPageInner() {
   const searchParams = useSearchParams();
   const { push } = useToast();
 
-  const [query, setQuery] = useState('');
+  // Typing is instant; the filter runs on the query 300ms after the last
+  // keystroke (#860).
+  const { input, query, setInput, clear: clearSearch, flush: applySearchNow } = useDebouncedSearch();
   const [preset, setPreset] = useState<Preset>('all');
   const [selected, setSelected] = useState<Order | null>(null);
   const [now] = useState(() => Date.now());
@@ -79,7 +90,19 @@ function OrdersPageInner() {
 
   // Reset to first page when filters change
   const handlePresetChange = (p: Preset) => { setPreset(p); setPage(0); };
-  const handleQueryChange = (q: string) => { setQuery(q); setPage(0); };
+  // A new query shows results from the first page.
+  useEffect(() => {
+    setPage(0);
+  }, [query]);
+
+  const agentsById = useMemo(() => new Map(agents.map((a) => [a.id, a])), [agents]);
+  const searchContext = useCallback(
+    (o: Order) => {
+      const agent = agentsById.get(o.api_key_id);
+      return { agentLabel: agent?.label ?? null, walletAddress: agent?.wallet_public_key ?? null };
+    },
+    [agentsById],
+  );
 
   const filtered = useMemo(() => {
     const DAY = 86_400_000;
@@ -102,18 +125,11 @@ function OrdersPageInner() {
         list = list.filter((o) => o.status === 'refunded' || o.status === 'refund_pending');
         break;
     }
-    if (query.trim()) {
-      const q = query.toLowerCase();
-      list = list.filter((o) => {
-        return (
-          o.id.toLowerCase().includes(q) ||
-          (o.api_key_label || '').toLowerCase().includes(q) ||
-          (o.stellar_txid || '').toLowerCase().includes(q)
-        );
-      });
+    if (normalizeQuery(query)) {
+      list = list.filter((o) => orderMatchesQuery(o, query, searchContext(o)));
     }
     return sortOrders(list, sortColumn, sortOrder);
-  }, [orders, query, preset, now, sortColumn, sortOrder]);
+  }, [orders, query, preset, now, sortColumn, sortOrder, searchContext]);
 
   const totalPages = Math.ceil(filtered.length / ROWS_PER_PAGE);
   const paginated = filtered.slice(page * ROWS_PER_PAGE, (page + 1) * ROWS_PER_PAGE);
@@ -142,11 +158,12 @@ function OrdersPageInner() {
       />
 
       <div style={{ display: 'flex', gap: '0.75rem', alignItems: 'center', flexWrap: 'wrap' }}>
-        <div style={{ flex: 1, maxWidth: 340 }}>
-          <Input
-            placeholder="Search by order id, agent, txid…"
-            value={query}
-            onChange={(e) => handleQueryChange(e.target.value)}
+        <div style={{ flex: 1, minWidth: 220, maxWidth: 380 }}>
+          <OrdersSearchInput
+            value={input}
+            onChange={setInput}
+            onClear={clearSearch}
+            onSubmit={applySearchNow}
           />
         </div>
         <FilterChip active={preset === 'all'} onClick={() => handlePresetChange('all')} count={counts.all}>
@@ -189,29 +206,37 @@ function OrdersPageInner() {
       <Card padding={0}>
         {filtered.length === 0 ? (
           <EmptyState
-            title="No orders found"
+            title={normalizeQuery(query) && orders.length > 0 ? 'No matching orders' : 'No orders found'}
             description={
               orders.length === 0
                 ? 'Orders appear here the moment an agent creates one — live over SSE. Create a test order to get started.'
-                : 'No orders match your current filters. Adjust the search or create a new test order.'
+                : normalizeQuery(query)
+                  ? `No orders match “${query.trim()}”. Check the spelling, or search by order ID, agent, wallet address, transaction hash or merchant.`
+                  : 'No orders match your current filters. Adjust the search or create a new test order.'
             }
             action={
-              <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', justifyContent: 'center' }}>
-                <Button
-                  variant="primary"
-                  size="sm"
-                  onClick={() => router.push('/dashboard/developer')}
-                >
-                  Create Order
+              normalizeQuery(query) && orders.length > 0 ? (
+                <Button variant="secondary" size="sm" onClick={clearSearch}>
+                  Clear search
                 </Button>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  onClick={() => window.open('https://github.com/Stellarkard/Stellar_Card#readme', '_blank', 'noreferrer')}
-                >
-                  View Documentation
-                </Button>
-              </div>
+              ) : (
+                <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', justifyContent: 'center' }}>
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    onClick={() => router.push('/dashboard/developer')}
+                  >
+                    Create Order
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => window.open('https://github.com/Stellarkard/Stellar_Card#readme', '_blank', 'noreferrer')}
+                  >
+                    View Documentation
+                  </Button>
+                </div>
+              )
             }
           />
         ) : (
@@ -257,12 +282,13 @@ function OrdersPageInner() {
                     }}
                   >
                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
-                      {o.id.slice(0, 8)}
+                      <Highlight text={o.id.slice(0, 8)} query={query} />
                       <CopyButton value={o.id} label="Copy order ID" />
                     </span>
                   </td>
                   <td style={{ fontSize: '0.76rem' }}>
-                    {o.api_key_label || o.api_key_id.slice(0, 8)}
+                    <Highlight text={o.api_key_label || o.api_key_id.slice(0, 8)} query={query} />
+                    <MatchNote order={o} query={query} context={searchContext(o)} />
                   </td>
                   <td
                     style={{
@@ -359,6 +385,38 @@ function OrdersPageInner() {
         />
       )}
     </PageContainer>
+  );
+}
+
+/**
+ * When a row matched on something the table does not show (wallet address,
+ * transaction hash or merchant), say what matched so the row never looks
+ * like a false positive.
+ */
+function MatchNote({
+  order,
+  query,
+  context,
+}: {
+  order: Order;
+  query: string;
+  context: { agentLabel: string | null; walletAddress: string | null };
+}) {
+  if (!normalizeQuery(query)) return null;
+  const fields = matchedFields(order, query, context);
+  const hidden = fields.find((f) => f === 'address' || f === 'txid' || f === 'merchant');
+  if (!hidden) return null;
+  const source =
+    hidden === 'address' ? context.walletAddress : hidden === 'txid' ? order.stellar_txid : order.card_brand;
+  const text = source ? snippetAround(source, query) : null;
+  if (!text) return null;
+  return (
+    <div style={{ fontSize: '0.64rem', color: 'var(--fg-dim)', marginTop: 2 }}>
+      {SEARCH_FIELD_LABELS[hidden]}:{' '}
+      <span style={{ fontFamily: 'var(--font-mono)' }}>
+        <Highlight text={text} query={query} />
+      </span>
+    </div>
   );
 }
 

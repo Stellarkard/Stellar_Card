@@ -36,6 +36,8 @@ export default defineConfig({
           include: [
             'app/dashboard/_lib/**/*.test.ts',
             'app/dashboard/_ui/**/*.test.ts',
+            'app/dashboard/orders/**/*.test.ts',
+            'app/dashboard/orders/**/*.test.tsx',
             'app/dashboard/developer/ApiKeysSection.test.tsx',
             'app/components/**/*.test.tsx',
             '.storybook/**/*.test.ts',
