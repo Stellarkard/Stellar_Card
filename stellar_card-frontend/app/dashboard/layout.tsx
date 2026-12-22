@@ -20,10 +20,14 @@ import { AuthGate } from './_shell/AuthGate';
 import { FeedbackLauncher } from './_shell/FeedbackLauncher';
 import { DynamicCommandPalette, DynamicOnboardingModal } from '@/app/lib/dynamic-imports';
 import { MobileDrawer } from '@/app/components/MobileDrawer';
+import { useSidebarShortcut } from './_lib/useSidebarCollapsed';
 
 function ShellInner({ children }: { children: ReactNode }) {
   const { loading, authError } = useDashboard();
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  // Ctrl/Cmd+B toggles the sidebar. Registered once here, not in Sidebar,
+  // because Sidebar renders twice (desktop rail and mobile drawer).
+  useSidebarShortcut();
 
   if (loading) {
     return (
@@ -65,7 +69,7 @@ function ShellInner({ children }: { children: ReactNode }) {
 
       {/* Mobile slide-over drawer */}
       <MobileDrawer open={mobileNavOpen} onClose={() => setMobileNavOpen(false)}>
-        <Sidebar />
+        <Sidebar collapsible={false} />
       </MobileDrawer>
 
       <div

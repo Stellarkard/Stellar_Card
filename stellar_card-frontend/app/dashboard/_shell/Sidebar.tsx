@@ -6,11 +6,13 @@
 
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
-import type { ReactNode } from 'react';
+import { useState, type FocusEvent, type MouseEvent, type ReactNode } from 'react';
 import { useDashboard } from '../_lib/DashboardProvider';
 import { usePermissions } from '../_lib/usePermissions';
 import type { Permission } from '../_lib/permissions';
 import { Wordmark } from '@/app/components/Wordmark';
+import { useSidebarCollapsed } from '../_lib/useSidebarCollapsed';
+import { sidebarShortcutHint } from '../_lib/sidebarState';
 
 interface Item {
   href: string;
@@ -216,8 +218,52 @@ const SECTIONS: Section[] = [
   },
 ];
 
-export function Sidebar() {
+interface TooltipState {
+  label: string;
+  top: number;
+  left: number;
+}
+
+function ToggleIcon({ collapsed }: { collapsed: boolean }) {
+  return (
+    <svg
+      width="16"
+      height="16"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.75"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <path d="M9 4v16" />
+      {collapsed ? <path d="M14 10l2 2-2 2" /> : <path d="M16 10l-2 2 2 2" />}
+    </svg>
+  );
+}
+
+/**
+ * `collapsible` is false in the mobile drawer, which is always full width.
+ */
+export function Sidebar({ collapsible = true }: { collapsible?: boolean }) {
   const pathname = usePathname();
+  const { collapsed, toggle } = useSidebarCollapsed();
+  const rail = collapsible && collapsed;
+  const [tooltip, setTooltip] = useState<TooltipState | null>(null);
+
+  // Collapsed icon buttons have no visible label, so show a floating one on
+  // hover and keyboard focus. It is position:fixed so the sidebar's own
+  // overflow cannot clip it. Escape dismisses it (WCAG 1.4.13).
+  const showTooltip = (label: string) => (event: MouseEvent | FocusEvent) => {
+    if (!rail) return;
+    const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
+    setTooltip({ label, top: rect.top + rect.height / 2, left: rect.right + 8 });
+  };
+  const hideTooltip = () => setTooltip(null);
+  const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform);
+  const shortcut = sidebarShortcutHint(isMac);
   const { approvals, user } = useDashboard();
   const perms = usePermissions();
   const approvalCount = approvals.length;
@@ -226,8 +272,12 @@ export function Sidebar() {
   return (
     <aside
       className="dashboard-sidebar"
+      id={collapsible ? 'dashboard-sidebar' : undefined}
+      data-collapsible={collapsible ? 'true' : 'false'}
+      onKeyDown={(e) => {
+        if (e.key === 'Escape') hideTooltip();
+      }}
       style={{
-        width: 200,
         flexShrink: 0,
         borderRight: '1px solid var(--border)',
         background: 'var(--bg)',
@@ -241,33 +291,66 @@ export function Sidebar() {
         overflowY: 'auto',
       }}
     >
-      <Link
-        href="/dashboard/overview"
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          gap: '0.6rem',
-          padding: '0.55rem 0.75rem',
-          textDecoration: 'none',
-          color: 'var(--fg)',
-        }}
-      >
-        <Wordmark height={18} />
-        <span
+      <div className="sidebar-header">
+        <Link
+          href="/dashboard/overview"
+          className="sidebar-brand sidebar-fade"
+          aria-label="Stellar_Card dashboard overview"
+          // Hidden by CSS when collapsed, so keep it out of the tab order too.
+          tabIndex={rail ? -1 : undefined}
+          aria-hidden={rail ? true : undefined}
           style={{
-            fontSize: '0.54rem',
-            color: 'var(--fg-dim)',
-            padding: '0.12rem 0.38rem',
-            border: '1px solid var(--border)',
-            borderRadius: 3,
-            textTransform: 'uppercase',
-            letterSpacing: '0.08em',
-            fontFamily: 'var(--font-mono)',
+            display: 'flex',
+            alignItems: 'center',
+            gap: '0.6rem',
+            padding: '0.55rem 0.75rem',
+            textDecoration: 'none',
+            color: 'var(--fg)',
           }}
         >
-          Beta
-        </span>
-      </Link>
+          <Wordmark height={18} />
+          <span
+            style={{
+              fontSize: '0.54rem',
+              color: 'var(--fg-dim)',
+              padding: '0.12rem 0.38rem',
+              border: '1px solid var(--border)',
+              borderRadius: 3,
+              textTransform: 'uppercase',
+              letterSpacing: '0.08em',
+              fontFamily: 'var(--font-mono)',
+            }}
+          >
+            Beta
+          </span>
+        </Link>
+        {collapsible && (
+          <button
+            type="button"
+            onClick={toggle}
+            aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+            aria-expanded={!collapsed}
+            aria-controls="dashboard-sidebar"
+            aria-keyshortcuts="Control+B Meta+B"
+            title={`${collapsed ? 'Expand' : 'Collapse'} sidebar (${shortcut})`}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              width: 28,
+              height: 28,
+              flexShrink: 0,
+              border: '1px solid var(--border)',
+              borderRadius: 6,
+              background: 'transparent',
+              color: 'var(--fg-dim)',
+              cursor: 'pointer',
+            }}
+          >
+            <ToggleIcon collapsed={collapsed} />
+          </button>
+        )}
+      </div>
 
       {SECTIONS.map((section, sIdx) => {
         if (section.platformOwnerOnly && !isPlatformOwner) return null;
@@ -277,6 +360,8 @@ export function Sidebar() {
           <div key={sIdx} style={{ display: 'flex', flexDirection: 'column', gap: '0.15rem' }}>
             {section.label && (
               <div
+                className="sidebar-section-label"
+                aria-hidden={rail ? true : undefined}
                 style={{
                   fontSize: '0.62rem',
                   textTransform: 'uppercase',
@@ -295,6 +380,13 @@ export function Sidebar() {
                 <Link
                   key={item.href}
                   href={item.href}
+                  className="sidebar-link"
+                  aria-label={item.label}
+                  aria-current={active ? 'page' : undefined}
+                  onMouseEnter={showTooltip(item.label)}
+                  onMouseLeave={hideTooltip}
+                  onFocus={showTooltip(item.label)}
+                  onBlur={hideTooltip}
                   style={{
                     display: 'flex',
                     alignItems: 'center',
@@ -310,9 +402,12 @@ export function Sidebar() {
                   }}
                 >
                   <span style={{ color: active ? 'var(--fg)' : 'var(--fg-dim)' }}>{item.icon}</span>
-                  <span style={{ flex: 1 }}>{item.label}</span>
+                  <span className="sidebar-fade" style={{ flex: 1 }}>
+                    {item.label}
+                  </span>
                   {item.badge === 'approvals' && approvalCount > 0 && (
                     <span
+                      className="sidebar-badge"
                       style={{
                         minWidth: 16,
                         height: 16,
@@ -337,6 +432,30 @@ export function Sidebar() {
           </div>
         );
       })}
+      {rail && tooltip && (
+        <div
+          role="tooltip"
+          style={{
+            position: 'fixed',
+            top: tooltip.top,
+            left: tooltip.left,
+            transform: 'translateY(-50%)',
+            padding: '0.3rem 0.55rem',
+            borderRadius: 6,
+            background: 'var(--surface)',
+            border: '1px solid var(--border-strong, var(--border))',
+            color: 'var(--fg)',
+            fontSize: '0.74rem',
+            fontWeight: 500,
+            whiteSpace: 'nowrap',
+            boxShadow: '0 4px 14px rgba(0,0,0,0.25)',
+            pointerEvents: 'none',
+            zIndex: 60,
+          }}
+        >
+          {tooltip.label}
+        </div>
+      )}
     </aside>
   );
 }

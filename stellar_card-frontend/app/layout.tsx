@@ -3,6 +3,7 @@ import { Fraunces, IBM_Plex_Sans, IBM_Plex_Mono } from 'next/font/google';
 import { headers } from 'next/headers';
 import { MarketingChrome } from '@/app/components/MarketingChrome';
 import { OfflineBanner } from '@/app/components/OfflineBanner';
+import { SIDEBAR_INIT_SCRIPT } from '@/app/dashboard/_lib/sidebarState';
 import './globals.css';
 
 // Typography system. The marketing + docs surface runs Fraunces for
@@ -198,9 +199,16 @@ export default async function RootLayout({
       // attribute Next warns on every route change and Chrome can
       // animate the scroll-to-top on navigation, which looks weird.
       data-scroll-behavior="smooth"
+      // The sidebar init script below may add data-sidebar before React
+      // hydrates; that attribute is intentional and not a mismatch.
+      suppressHydrationWarning
       className={`${displayFont.variable} ${bodyFont.variable} ${monoFont.variable}`}
     >
       <head>
+        {/* Applies the saved sidebar state before first paint so the
+            dashboard never shifts when it hydrates (#846). Same nonce as
+            the JSON-LD tag below so the strict CSP allows it. */}
+        <script nonce={nonce} dangerouslySetInnerHTML={{ __html: SIDEBAR_INIT_SCRIPT }} />
         {/* Structured data — emit as script tags rather than metadata
             so Google picks up both nodes under a single JSON array. */}
         <script
