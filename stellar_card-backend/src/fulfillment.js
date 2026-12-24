@@ -834,6 +834,37 @@ async function refundOrQuarantine(orderId, publicErrorMessage) {
   return scheduleRefund(orderId);
 }
 
+const { enqueueCardFulfillmentEmail } = require('./lib/email');
+
+/**
+ * Non-blocking hook called when a virtual card order is fulfilled (#606).
+ * Enqueues a customer receipt email containing only the secure claim link
+ * (never PAN/CVV). Returns null when no customer email or claim URL is set.
+ * @param {{
+ *   to?: string | null,
+ *   orderId: string,
+ *   merchantName?: string,
+ *   amountUsd: string | number,
+ *   claimUrl?: string | null,
+ * }} params
+ * @param {{ queue?: { enqueue: (payload: any) => string } }} [opts]
+ * @returns {string | null}
+ */
+function notifyCustomerCardFulfilled(params, opts = {}) {
+  if (!params || !params.to || !params.claimUrl) return null;
+  const payload = {
+    to: params.to,
+    orderId: params.orderId,
+    merchantName: params.merchantName,
+    amountUsd: params.amountUsd,
+    claimUrl: params.claimUrl,
+  };
+  if (opts.queue) {
+    return opts.queue.enqueue(payload);
+  }
+  return enqueueCardFulfillmentEmail(payload);
+}
+
 module.exports = {
   isFrozen,
   scheduleRefund,
@@ -842,6 +873,7 @@ module.exports = {
   enqueueWebhook,
   fireWebhook,
   redactCardFields,
+  notifyCustomerCardFulfilled,
   calculateWebhookBackoff,
   getWebhookRetryDelay,
   getWebhookMaxAttempts,

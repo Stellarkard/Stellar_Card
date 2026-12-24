@@ -131,6 +131,13 @@ const ISO_3166_1_ALPHA2 = new Set([
 
 // US ZIP code: 5 digits, optionally followed by a hyphen and 4 digits.
 const US_ZIP_RE = /^\d{5}(-\d{4})?$/;
+const CA_POSTAL_RE = /^[ABCEGHJ-NPRSTVXY]\d[ABCEGHJ-NPRSTV-Z][ -]?\d[ABCEGHJ-NPRSTV-Z]\d$/i;
+const GB_POSTAL_RE = /^[A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2}$/i;
+const PO_BOX_RE = /^(?:P\.?\s*O\.?\s*BOX|POST\s*OFFICE\s*BOX)\b/i;
+
+function collapseWhitespace(value) {
+  return String(value).trim().replace(/\s+/g, ' ');
+}
 
 /**
  * Title-case a city name: capitalize the first letter of each word,
@@ -192,7 +199,7 @@ function titleCaseCity(city) {
  * @param {CardholderAddress} address
  * @returns {NormalizedAddress}
  */
-function normalizeCardholderAddress(address) {
+function normalizeCardholderAddress(address, options = {}) {
   if (!address || typeof address !== 'object') {
     const err = new Error('Address must be a plain object');
     /** @type {any} */ (err).invalidFields = ['address'];
@@ -223,6 +230,15 @@ function normalizeCardholderAddress(address) {
     errors.postalCode =
       `'${rawPostal}' is not a valid US ZIP code — expected 5 digits (12345) ` +
       `or ZIP+4 format (12345-6789)`;
+  } else if (country === 'CA' && !CA_POSTAL_RE.test(rawPostal)) {
+    invalidFields.push('postalCode');
+    errors.postalCode = `'${rawPostal}' is not a valid Canadian postal code`;
+  } else if (country === 'GB' && !GB_POSTAL_RE.test(rawPostal)) {
+    invalidFields.push('postalCode');
+    errors.postalCode = `'${rawPostal}' is not a valid UK postal code`;
+  } else if (rawCountry && !ISO_3166_1_ALPHA2.has(rawCountry)) {
+    invalidFields.push('postalCode');
+    errors.postalCode = 'postalCode cannot be validated because country is invalid';
   }
 
   // ── street ───────────────────────────────────────────────────────────────
@@ -230,6 +246,31 @@ function normalizeCardholderAddress(address) {
   if (!rawStreet) {
     invalidFields.push('street');
     errors.street = 'street is required';
+  } else {
+    const normalizedStreet = collapseWhitespace(rawStreet);
+    if (PO_BOX_RE.test(normalizedStreet)) {
+      const issuingPolicy = options.issuingPolicy || address.issuingPolicy;
+      const poBoxRestricted =
+        options.rejectPoBox === true ||
+        options.allowPoBox === false ||
+        issuingPolicy?.allowPoBox === false;
+      if (poBoxRestricted) {
+        invalidFields.push('street');
+        errors.street = 'PO Box addresses are not permitted by issuing policy';
+      }
+    }
+  }
+
+  const rawState = address.state !== undefined ? collapseWhitespace(address.state) : '';
+  if (rawState) {
+    const stateCode = rawState.toUpperCase();
+    if (country === 'US' && !/^[A-Z]{2}$/.test(stateCode)) {
+      invalidFields.push('state');
+      errors.state = 'US state must be a two-letter state code';
+    } else if (country === 'CA' && !/^[ABCEGHJKLMNPRSTVXY]{2}$/.test(stateCode)) {
+      invalidFields.push('state');
+      errors.state = 'Canadian province must be a two-letter province code';
+    }
   }
 
   // ── city ─────────────────────────────────────────────────────────────────
@@ -251,11 +292,11 @@ function normalizeCardholderAddress(address) {
   }
 
   return {
-    street: rawStreet,
-    ...(address.street2 !== undefined && { street2: String(address.street2).trim() }),
+    street: collapseWhitespace(rawStreet),
+    ...(address.street2 !== undefined && { street2: collapseWhitespace(address.street2) }),
     city: titleCaseCity(rawCity),
-    ...(address.state !== undefined && { state: String(address.state).trim().toUpperCase() }),
-    postalCode: rawPostal,
+    ...(address.state !== undefined && { state: rawState.toUpperCase() }),
+    postalCode: country === 'CA' || country === 'GB' ? rawPostal.toUpperCase() : rawPostal,
     country,
   };
 }
@@ -265,5 +306,8 @@ module.exports = {
   normalizeCardholderAddress,
   titleCaseCity,
   ISO_3166_1_ALPHA2,
+  CA_POSTAL_RE,
+  GB_POSTAL_RE,
+  PO_BOX_RE,
   _resetWarnedBrands,
 };

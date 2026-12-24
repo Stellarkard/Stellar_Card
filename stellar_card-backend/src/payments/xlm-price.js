@@ -27,6 +27,12 @@
 const { event: bizEvent } = require('../lib/logger');
 
 const RATES_URL = 'https://rates.ctx.com/rates?symbol=xlmusd';
+const COINGECKO_URL = 'https://api.coingecko.com/api/v3/simple/price?ids=stellar&vs_currencies=usd';
+const BINANCE_URL = 'https://api.binance.com/api/v3/ticker/price?symbol=XLMUSDT';
+const STELLAR_DEX_ORDERBOOK_URL =
+  'https://horizon.stellar.org/order_book?selling_asset_type=native&buying_asset_type=credit_alphanum4&buying_asset_code=USDC&buying_asset_issuer=GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN&limit=1';
+
+const DEFAULT_ORACLE_TIMEOUT_MS = 10_000;
 
 // XLM/USD sanity bounds. Historical range is ~$0.01 to ~$1.00; we
 // widen both sides by an order of magnitude so a transient market
@@ -73,12 +79,82 @@ function _resetCache() {
 }
 
 /**
- * Fetch the current XLM/USD price from the CTX rates API.
- * Returns the ctx-average price as a number (e.g. 0.1550).
- * Throws if the API is unreachable, the ctx-average entry is missing,
- * or the returned price is outside the sanity bounds.
+ * Validate a parsed price against positivity and sanity bounds.
+ * @param {number} price
+ * @param {string} sourceName
+ * @returns {number}
  */
-async function getXlmUsdPrice() {
+function assertSanePrice(price, sourceName) {
+  if (!Number.isFinite(price) || price <= 0) {
+    throw new Error(`Invalid XLM price from ${sourceName}: ${price}`);
+  }
+  if (price < MIN_SANE_PRICE || price > MAX_SANE_PRICE) {
+    bizEvent('xlm_price.out_of_bounds', {
+      source: sourceName,
+      price,
+      min: MIN_SANE_PRICE,
+      max: MAX_SANE_PRICE,
+    });
+    throw new Error(
+      `XLM price ${price} from ${sourceName} is outside sanity bounds [${MIN_SANE_PRICE}, ${MAX_SANE_PRICE}] — ` +
+        `refusing to quote. This usually means the rates API returned bad data.`,
+    );
+  }
+  return price;
+}
+
+/**
+ * Fetch from a single oracle URL with timeout and parser.
+ * @param {string} name
+ * @param {string} url
+ * @param {(body: any) => number} parsePrice
+ * @param {number} timeoutMs
+ * @returns {Promise<number>}
+ */
+async function fetchOracle(name, url, parsePrice, timeoutMs) {
+  const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+  if (!res.ok) throw new Error(`${name} rates API error: HTTP ${res.status}`);
+  const body = await res.json();
+  const price = parsePrice(body);
+  return assertSanePrice(price, name);
+}
+
+/**
+ * Built-in secondary fallback oracles: CoinGecko -> Binance -> Stellar DEX orderbook (#604).
+ */
+const FALLBACK_ORACLES = [
+  {
+    name: 'coingecko',
+    url: COINGECKO_URL,
+    parse: (/** @type {any} */ body) => parseFloat(body?.stellar?.usd),
+  },
+  {
+    name: 'binance',
+    url: BINANCE_URL,
+    parse: (/** @type {any} */ body) => parseFloat(body?.price),
+  },
+  {
+    name: 'stellar-dex',
+    url: STELLAR_DEX_ORDERBOOK_URL,
+    parse: (/** @type {any} */ body) => {
+      const bid = parseFloat(body?.bids?.[0]?.price);
+      const ask = parseFloat(body?.asks?.[0]?.price);
+      if (Number.isFinite(bid) && bid > 0 && Number.isFinite(ask) && ask > 0) {
+        return (bid + ask) / 2;
+      }
+      return Number.isFinite(bid) && bid > 0 ? bid : ask;
+    },
+  },
+];
+
+/**
+ * Fetch the current XLM/USD price from the CTX rates API, optionally falling
+ * back through CoinGecko, Binance, and Stellar DEX orderbook when
+ * `opts.enableFallback` (or `XLM_PRICE_FALLBACK_ENABLED=true`) is set.
+ * @param {{ enableFallback?: boolean, timeoutMs?: number }} [opts]
+ * @returns {Promise<number>}
+ */
+async function getXlmUsdPrice(opts = {}) {
   // Cache hit — return immediately. Cache entries are tagged with
   // their fetch time so the age is queryable from tests and future
   // /status instrumentation.
@@ -92,38 +168,44 @@ async function getXlmUsdPrice() {
     return _inFlight;
   }
 
-  // Start a fresh fetch, stash as in-flight so concurrent cache-
-  // miss callers share it. The IIFE wraps the original fetch +
-  // validate + cache logic and guarantees `_inFlight = null` via
-  // finally, regardless of whether the fetch succeeds, times out,
-  // returns a bad shape, or returns an out-of-bounds price.
+  const enableFallback = opts.enableFallback ?? process.env.XLM_PRICE_FALLBACK_ENABLED === 'true';
+  const timeoutMs =
+    typeof opts.timeoutMs === 'number' && opts.timeoutMs > 0
+      ? opts.timeoutMs
+      : DEFAULT_ORACLE_TIMEOUT_MS;
+
   _inFlight = (async () => {
     try {
-      const res = await fetch(RATES_URL, { signal: AbortSignal.timeout(10000) });
-      if (!res.ok) throw new Error(`CTX rates API error: HTTP ${res.status}`);
+      const primaryParse = (/** @type {any} */ rates) => {
+        if (!Array.isArray(rates)) {
+          throw new Error(`CTX rates API returned non-array response (got ${typeof rates})`);
+        }
+        const avg = rates.find((r) => r && r.source === 'ctx-average');
+        if (!avg) throw new Error('ctx-average entry missing from CTX rates response');
+        return parseFloat(avg.price);
+      };
 
-      const rates = await res.json();
-      if (!Array.isArray(rates)) {
-        throw new Error(`CTX rates API returned non-array response (got ${typeof rates})`);
-      }
-      const avg = rates.find((r) => r && r.source === 'ctx-average');
-      if (!avg) throw new Error('ctx-average entry missing from CTX rates response');
+      try {
+        const price = await fetchOracle('CTX', RATES_URL, primaryParse, timeoutMs);
+        _cache = { price, fetchedAt: Date.now() };
+        return price;
+      } catch (primaryErr) {
+        if (!enableFallback) throw primaryErr;
 
-      const price = parseFloat(avg.price);
-      if (!Number.isFinite(price) || price <= 0) {
-        throw new Error(`Invalid XLM price from CTX: ${avg.price}`);
+        /** @type {unknown} */
+        let lastErr = primaryErr;
+        for (const oracle of FALLBACK_ORACLES) {
+          try {
+            const price = await fetchOracle(oracle.name, oracle.url, oracle.parse, timeoutMs);
+            bizEvent('xlm_price.fallback_used', { source: oracle.name, price });
+            _cache = { price, fetchedAt: Date.now() };
+            return price;
+          } catch (err) {
+            lastErr = err;
+          }
+        }
+        throw lastErr;
       }
-      if (price < MIN_SANE_PRICE || price > MAX_SANE_PRICE) {
-        // Don't cache a garbage value — force the next caller to re-fetch.
-        bizEvent('xlm_price.out_of_bounds', { price, min: MIN_SANE_PRICE, max: MAX_SANE_PRICE });
-        throw new Error(
-          `XLM price ${price} is outside sanity bounds [${MIN_SANE_PRICE}, ${MAX_SANE_PRICE}] — ` +
-            `refusing to quote. This usually means the CTX rates API returned bad data.`,
-        );
-      }
-
-      _cache = { price, fetchedAt: Date.now() };
-      return price;
     } finally {
       // Always clear the in-flight ref so the next batch can start
       // fresh. Cleared even on rejection — subsequent callers will
@@ -154,4 +236,13 @@ async function usdToXlm(amountUsd) {
   return xlm.toFixed(7);
 }
 
-module.exports = { getXlmUsdPrice, usdToXlm, _resetCache };
+module.exports = {
+  getXlmUsdPrice,
+  usdToXlm,
+  _resetCache,
+  RATES_URL,
+  COINGECKO_URL,
+  BINANCE_URL,
+  STELLAR_DEX_ORDERBOOK_URL,
+  CACHE_TTL_MS,
+};

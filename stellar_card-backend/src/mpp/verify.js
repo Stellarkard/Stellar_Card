@@ -53,7 +53,6 @@ function _evictExpiredNonces(now = Date.now()) {
 function _resetNonceCache() {
   _usedNonces.clear();
 }
-=======
 
 // Lazy — only constructed when a credential arrives.
 let _rpcServer = null;

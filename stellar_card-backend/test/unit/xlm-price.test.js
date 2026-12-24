@@ -318,6 +318,106 @@ describe('xlm-price — F5 in-flight promise memoization', () => {
   });
 });
 
+describe('xlm-price — oracle failover, timeout, zero/negative rejection, and TTL re-fetch (#604)', () => {
+  const realDateNow = Date.now;
+
+  beforeEach(() => {
+    fetchImpl = null;
+    fetchCount = 0;
+  });
+
+  afterEach(() => {
+    Date.now = realDateNow;
+    fetchImpl = null;
+  });
+
+  it('re-fetches fresh price after 30s cache TTL expires', async () => {
+    let now = 5_000_000;
+    Date.now = () => now;
+    const { getXlmUsdPrice, _resetCache, CACHE_TTL_MS } = freshModule();
+    _resetCache();
+
+    let call = 0;
+    mockFetch(() => {
+      call += 1;
+      return jsonResponse(ctxAverage(call === 1 ? '0.1200' : '0.1350'));
+    });
+
+    assert.equal(await getXlmUsdPrice(), 0.12);
+    now += CACHE_TTL_MS - 1_000;
+    assert.equal(await getXlmUsdPrice(), 0.12);
+    assert.equal(fetchCount, 1);
+
+    now += 2_000; // expired
+    assert.equal(await getXlmUsdPrice(), 0.135);
+    assert.equal(fetchCount, 2);
+  });
+
+  it('falls back to CoinGecko when primary CTX oracle returns 5xx', async () => {
+    const { getXlmUsdPrice, _resetCache, RATES_URL, COINGECKO_URL } = freshModule();
+    _resetCache();
+
+    mockFetch((url) => {
+      if (url === RATES_URL) return jsonResponse({ error: 'upstream down' }, 503);
+      if (url === COINGECKO_URL) return jsonResponse({ stellar: { usd: 0.1425 } });
+      throw new Error(`unexpected url ${url}`);
+    });
+
+    const price = await getXlmUsdPrice({ enableFallback: true });
+    assert.equal(price, 0.1425);
+    assert.equal(fetchCount, 2);
+  });
+
+  it('falls back through CoinGecko -> Binance -> Stellar DEX orderbook on timeout and zero/negative prices', async () => {
+    const {
+      getXlmUsdPrice,
+      _resetCache,
+      RATES_URL,
+      COINGECKO_URL,
+      BINANCE_URL,
+      STELLAR_DEX_ORDERBOOK_URL,
+    } = freshModule();
+    _resetCache();
+
+    mockFetch((url) => {
+      if (url === RATES_URL) {
+        const err = new Error('The operation was aborted due to timeout');
+        err.name = 'TimeoutError';
+        return Promise.reject(err);
+      }
+      if (url === COINGECKO_URL) return jsonResponse({ stellar: { usd: 0 } }); // zero rejected
+      if (url === BINANCE_URL) return jsonResponse({ price: '-0.05' }); // negative rejected
+      if (url === STELLAR_DEX_ORDERBOOK_URL) {
+        return jsonResponse({
+          bids: [{ price: '0.1500' }],
+          asks: [{ price: '0.1520' }],
+        });
+      }
+      throw new Error(`unexpected url ${url}`);
+    });
+
+    const price = await getXlmUsdPrice({ enableFallback: true });
+    assert.equal(Number(price.toFixed(4)), 0.151);
+    assert.equal(fetchCount, 4);
+  });
+
+  it('falls back to Binance when primary returns 0 and CoinGecko returns 502', async () => {
+    const { getXlmUsdPrice, _resetCache, RATES_URL, COINGECKO_URL, BINANCE_URL } = freshModule();
+    _resetCache();
+
+    mockFetch((url) => {
+      if (url === RATES_URL) return jsonResponse(ctxAverage('0'));
+      if (url === COINGECKO_URL) return jsonResponse({ error: 'bad gateway' }, 502);
+      if (url === BINANCE_URL) return jsonResponse({ price: '0.1615' });
+      throw new Error(`unexpected url ${url}`);
+    });
+
+    const price = await getXlmUsdPrice({ enableFallback: true });
+    assert.equal(price, 0.1615);
+    assert.equal(fetchCount, 3);
+  });
+});
+
 // Restore real fetch on process exit so we don't leak the stub into
 // other test files loaded by the same Node runner.
 process.on('exit', () => {

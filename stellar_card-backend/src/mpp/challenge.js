@@ -33,32 +33,6 @@ const DEFAULT_PRUNE_BATCH_SIZE = 500;
 /** @type {Map<string, { createdAt: number, expiresAt: number }>} */
 const activeChallenges = new Map();
 
-// In-memory index of unredeemed authorization nonces associated with
-// pending MPP challenges: nonce → { challengeId, expiresAt }.
-/** @type {Map<string, { challengeId: string, expiresAt: number }>} */
-const pendingAuthNonces = new Map();
-
-/**
- * Register an unredeemed authorization nonce bound to a challenge.
- * @param {string} nonce
- * @param {string} challengeId
- * @param {Date | number} expiresAt
- */
-function registerAuthNonce(nonce, challengeId, expiresAt) {
-  const ts = expiresAt instanceof Date ? expiresAt.getTime() : Number(expiresAt);
-  if (typeof nonce !== 'string' || nonce.length === 0 || !Number.isFinite(ts)) return;
-  pendingAuthNonces.set(nonce, { challengeId, expiresAt: ts });
-}
-
-/**
- * Consume (delete) an authorization nonce upon redemption.
- * @param {string} nonce
- * @returns {boolean}
- */
-function consumeAuthNonce(nonce) {
-  return pendingAuthNonces.delete(nonce);
-}
-
 // ── Request validation ───────────────────────────────────────────────────
 // Rejects malformed challenge requests before any row is written. Error
 // codes are part of the public contract and must not change.
