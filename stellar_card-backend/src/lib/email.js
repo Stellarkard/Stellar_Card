@@ -421,9 +421,312 @@ async function sendAlertEmail({ to, subject, body }) {
   });
 }
 
+// ── Card fulfillment customer receipt email & async retry queue (#606) ────────
+
+const SENSITIVE_PAN_RE = /\b(?:\d[ -]?){13,19}\b/;
+const SENSITIVE_CVV_RE = /\b(?:cvv|cvc|security\s*code)\s*[:=#]?\s*\d{3,4}\b/i;
+
+/**
+ * Guard ensuring sensitive card details (PAN or CVV) are never transmitted
+ * in plaintext customer emails (#606).
+ * @param {string} text
+ */
+function assertNoSensitiveCardData(text) {
+  if (SENSITIVE_PAN_RE.test(text) || SENSITIVE_CVV_RE.test(text)) {
+    throw new Error(
+      'Refusing to send email: sensitive card details (PAN/CVV) must never be transmitted in plaintext emails; use a secure claim link instead.',
+    );
+  }
+}
+
+/**
+ * Render a responsive dark-mode HTML & plaintext virtual card fulfillment
+ * receipt email containing only a secure claim link (never PAN/CVV).
+ * @param {{
+ *   orderId: string,
+ *   merchantName?: string,
+ *   amountUsd: string | number,
+ *   claimUrl: string,
+ * }} params
+ */
+function renderCardFulfillmentEmail({ orderId, merchantName, amountUsd, claimUrl }) {
+  if (!claimUrl || !/^https?:\/\//i.test(claimUrl)) {
+    throw new Error('renderCardFulfillmentEmail requires a valid http(s) claimUrl');
+  }
+  const safeOrderId = sanitizeHeader(orderId);
+  const safeMerchant = sanitizeHeader(merchantName || 'Virtual Card');
+  const safeAmount = sanitizeHeader(String(amountUsd));
+
+  // Verify interpolated fields do not carry sensitive PAN/CVV data.
+  assertNoSensitiveCardData(`${safeOrderId} ${safeMerchant} ${safeAmount} ${claimUrl}`);
+
+  const subject = sanitizeHeader(`Your Stellar_Card receipt ($${safeAmount} — ${safeMerchant})`);
+
+  const htmlBody = `
+    ${eyebrow('Card Ready')}
+    ${headline('Your virtual card is ready to claim')}
+    <p style="margin:0 0 20px 0;color:${COLOR.muted};font-size:14px;line-height:1.65;">
+      Your order <strong style="color:${COLOR.text};font-family:${FONT_MONO};">${escapeHtml(safeOrderId)}</strong>
+      for <strong style="color:${COLOR.text};">$${escapeHtml(safeAmount)} USD</strong>
+      (${escapeHtml(safeMerchant)}) has been fulfilled.
+    </p>
+    <p style="margin:0 0 24px 0;color:${COLOR.muted};font-size:13px;line-height:1.6;">
+      For your security, card numbers and CVV codes are never sent by email. Use the secure claim link below to view and activate your virtual card.
+    </p>
+    ${button(claimUrl, 'Claim virtual card')}
+    <p style="margin:24px 0 0 0;color:${COLOR.faint};font-size:12px;line-height:1.5;word-break:break-all;">
+      Direct link: ${escapeHtml(claimUrl)}
+    </p>
+  `;
+
+  const text = [
+    `Your Stellar_Card order ${safeOrderId} ($${safeAmount} USD — ${safeMerchant}) is ready.`,
+    '',
+    'For your security, card numbers and CVV codes are never sent by email.',
+    `Claim and activate your virtual card securely: ${claimUrl}`,
+    '',
+    '— stellar_card.com',
+  ].join('\n');
+
+  const html = wrap(subject, htmlBody);
+  return { subject, text, html };
+}
+
+/**
+ * Dispatch a rendered email via the configured provider (`smtp`, `sendgrid`,
+ * or `postmark`). Accepts injectable `transporter` / `fetch` for tests.
+ * @param {{ to: string, subject: string, text: string, html: string }} message
+ * @param {{
+ *   provider?: 'smtp' | 'sendgrid' | 'postmark',
+ *   transporter?: any,
+ *   fetch?: typeof fetch,
+ *   sendgridApiKey?: string,
+ *   postmarkToken?: string,
+ * }} [opts]
+ */
+async function dispatchEmail(message, opts = {}) {
+  const provider =
+    opts.provider ||
+    /** @type {'smtp' | 'sendgrid' | 'postmark'} */ (process.env.EMAIL_PROVIDER || 'smtp');
+  const doFetch = opts.fetch || fetch;
+
+  if (provider === 'sendgrid') {
+    const apiKey = opts.sendgridApiKey || process.env.SENDGRID_API_KEY;
+    if (!apiKey) throw new Error('SENDGRID_API_KEY is required when EMAIL_PROVIDER=sendgrid');
+    const res = await doFetch('https://api.sendgrid.com/v3/mail/send', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        personalizations: [{ to: [{ email: message.to }] }],
+        from: { email: process.env.SMTP_FROM || 'noreply@stellar_card.com' },
+        subject: message.subject,
+        content: [
+          { type: 'text/plain', value: message.text },
+          { type: 'text/html', value: message.html },
+        ],
+      }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) throw new Error(`SendGrid API error: HTTP ${res.status}`);
+    return { provider: 'sendgrid', status: res.status };
+  }
+
+  if (provider === 'postmark') {
+    const token = opts.postmarkToken || process.env.POSTMARK_SERVER_TOKEN;
+    if (!token) throw new Error('POSTMARK_SERVER_TOKEN is required when EMAIL_PROVIDER=postmark');
+    const res = await doFetch('https://api.postmarkapp.com/email', {
+      method: 'POST',
+      headers: {
+        'X-Postmark-Server-Token': token,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({
+        From: from(),
+        To: message.to,
+        Subject: message.subject,
+        TextBody: message.text,
+        HtmlBody: message.html,
+      }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) throw new Error(`Postmark API error: HTTP ${res.status}`);
+    return { provider: 'postmark', status: res.status };
+  }
+
+  const transporter = opts.transporter || getTransporter();
+  return sendMailStrict(transporter, {
+    from: from(),
+    to: message.to,
+    subject: message.subject,
+    text: message.text,
+    html: message.html,
+  });
+}
+
+/**
+ * Render and send a virtual card fulfillment receipt email.
+ * @param {{
+ *   to: string,
+ *   orderId: string,
+ *   merchantName?: string,
+ *   amountUsd: string | number,
+ *   claimUrl: string,
+ * }} payload
+ * @param {Parameters<typeof dispatchEmail>[1]} [opts]
+ */
+async function sendCardFulfillmentEmail(payload, opts = {}) {
+  const rendered = renderCardFulfillmentEmail(payload);
+  return dispatchEmail({ to: payload.to, ...rendered }, opts);
+}
+
+/**
+ * Asynchronous in-memory email notification retry queue with failure tracking (#606).
+ */
+class EmailNotificationQueue {
+  /**
+   * @param {{
+   *   maxRetries?: number,
+   *   retryDelayMs?: number,
+   *   sender?: (payload: any) => Promise<any>,
+   *   sleep?: (ms: number) => Promise<void>,
+   * }} [opts]
+   */
+  constructor(opts = {}) {
+    this.maxRetries =
+      typeof opts.maxRetries === 'number' && opts.maxRetries >= 0 ? opts.maxRetries : 3;
+    this.retryDelayMs =
+      typeof opts.retryDelayMs === 'number' && opts.retryDelayMs >= 0 ? opts.retryDelayMs : 250;
+    this.sender = opts.sender || ((payload) => sendCardFulfillmentEmail(payload));
+    this.sleep = opts.sleep || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+    /** @type {Array<{ id: string, payload: any, attempts: number }>} */
+    this.pending = [];
+    /** @type {Array<{ id: string, orderId: string, to: string, attempts: number, error: string, failedAt: string }>} */
+    this.failed = [];
+    this.sentCount = 0;
+    this.processing = false;
+    this._drainPromise = /** @type {Promise<void> | null} */ (null);
+  }
+
+  /**
+   * Enqueue a card fulfillment notification for async delivery.
+   * Validates sensitive data eagerly so bad payloads never enter the queue.
+   * @param {{
+   *   to: string,
+   *   orderId: string,
+   *   merchantName?: string,
+   *   amountUsd: string | number,
+   *   claimUrl: string,
+   * }} payload
+   */
+  enqueue(payload) {
+    // Validate template & sensitive-data guard synchronously before queuing.
+    renderCardFulfillmentEmail(payload);
+    const id = `${payload.orderId}:${Date.now()}:${this.pending.length}`;
+    this.pending.push({ id, payload, attempts: 0 });
+    this._scheduleProcess();
+    return id;
+  }
+
+  _scheduleProcess() {
+    if (this.processing) return;
+    this.processing = true;
+    this._drainPromise = this._processLoop().finally(() => {
+      this.processing = false;
+    });
+  }
+
+  async _processLoop() {
+    while (this.pending.length > 0) {
+      const job = this.pending.shift();
+      if (!job) break;
+      let delivered = false;
+      /** @type {unknown} */
+      let lastErr = null;
+
+      while (job.attempts <= this.maxRetries) {
+        job.attempts += 1;
+        try {
+          await this.sender(job.payload);
+          this.sentCount += 1;
+          delivered = true;
+          break;
+        } catch (err) {
+          lastErr = err;
+          if (job.attempts <= this.maxRetries && this.retryDelayMs > 0) {
+            await this.sleep(this.retryDelayMs * job.attempts);
+          }
+        }
+      }
+
+      if (!delivered) {
+        this.failed.push({
+          id: job.id,
+          orderId: job.payload.orderId,
+          to: job.payload.to,
+          attempts: job.attempts,
+          error: lastErr instanceof Error ? lastErr.message : String(lastErr),
+          failedAt: new Date().toISOString(),
+        });
+      }
+    }
+  }
+
+  /** Wait until all currently queued jobs finish processing. */
+  async drain() {
+    if (this._drainPromise) {
+      await this._drainPromise;
+    }
+  }
+
+  getStats() {
+    return {
+      pending: this.pending.length,
+      sent: this.sentCount,
+      failed: this.failed.length,
+    };
+  }
+
+  getFailed() {
+    return [...this.failed];
+  }
+
+  clear() {
+    this.pending = [];
+    this.failed = [];
+    this.sentCount = 0;
+  }
+}
+
+const fulfillmentEmailQueue = new EmailNotificationQueue();
+
+/**
+ * Enqueue a card fulfillment receipt email on the shared async queue.
+ * @param {{
+ *   to: string,
+ *   orderId: string,
+ *   merchantName?: string,
+ *   amountUsd: string | number,
+ *   claimUrl: string,
+ * }} payload
+ */
+function enqueueCardFulfillmentEmail(payload) {
+  return fulfillmentEmailQueue.enqueue(payload);
+}
+
 module.exports = {
   sendLoginCode,
   sendApprovalEmail,
   sendSpendAlertEmail,
   sendAlertEmail,
+  assertNoSensitiveCardData,
+  renderCardFulfillmentEmail,
+  dispatchEmail,
+  sendCardFulfillmentEmail,
+  EmailNotificationQueue,
+  fulfillmentEmailQueue,
+  enqueueCardFulfillmentEmail,
 };
