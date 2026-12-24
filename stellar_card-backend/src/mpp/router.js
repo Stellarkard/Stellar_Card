@@ -174,7 +174,7 @@ function buildMppRouter(opts = {}) {
 
   // ── Receipt polling (202 → 200 transition) ────────────────────────────
   router.get('/mpp/receipts/:id', receiptLimiter, (req, res) => {
-    const row = loadOrderByReceiptId(req.params.id);
+    const row = loadOrderByReceiptId(String(req.params.id));
     if (!row) {
       return sendProblem(
         res,

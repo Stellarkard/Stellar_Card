@@ -11,6 +11,9 @@ import { EmptyState } from '../_ui/EmptyState';
 import { fetchMerchants } from '../_lib/api';
 import type { EnabledMerchant } from '../_lib/types';
 import { formatUsd } from '../_lib/format';
+import { Input } from '../_ui/Input';
+import { Button } from '../_ui/Button';
+import { Drawer } from '../_ui/Drawer';
 
 const FALLBACK_CATEGORY = 'Other';
 
@@ -52,6 +55,12 @@ export default function MerchantsPage() {
         title="Merchants"
         subtitle="Gift card products Stellar_Card has onboarded. More are coming — contact support if you need a specific one enabled."
       />
+      <div style={{ display: 'flex', gap: '0.75rem', alignItems: 'center', marginBottom: '1rem' }}>
+        <div style={{ flex: 1, maxWidth: 420 }}>
+          <Input aria-label="Search merchants" placeholder="Search merchants…" value={query} onChange={(event) => setQuery(event.target.value)} />
+        </div>
+        <Button onClick={() => setRequestOpen(true)}>Request new merchant</Button>
+      </div>
 
       {error ? (
         <Card>
@@ -111,6 +120,8 @@ export default function MerchantsPage() {
           )}
         </>
       )}
+      <MerchantDetails merchant={selected} onClose={() => setSelected(null)} />
+      <RequestMerchantDialog open={requestOpen} onClose={() => setRequestOpen(false)} />
     </PageContainer>
   );
 }

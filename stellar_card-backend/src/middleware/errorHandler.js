@@ -41,7 +41,7 @@ const { captureException } = require('../lib/sentry-config');
  * Express error handling middleware.
  * Must be mounted last in the app middleware chain.
  *
- * @param {any} err - The unhandled error or thrown rejection reason.
+ * @param {any} err - The unhandled error, AppError, or thrown rejection.
  * @param {import('express').Request} req
  * @param {import('express').Response} res
  * @param {import('express').NextFunction} next
@@ -56,7 +56,9 @@ function errorHandler(err, req, res, next) {
   // stay byte-for-byte identical to src/middleware/corsDenial.js, or the
   // fallback silently becomes a second wire contract.
   if (err && err.message && err.message.startsWith('CORS:')) {
-    return res.status(403).json({ error: 'forbidden', message: 'Origin not allowed' });
+    return res
+      .status(403)
+      .json({ error: 'forbidden', message: 'Origin not allowed', req_id: requestId });
   }
 
   // Only trust an explicit 4xx as a genuine client error — that's the
@@ -107,7 +109,7 @@ function errorHandler(err, req, res, next) {
   // Emit structured event for observability pipeline
   try {
     bizEvent('request.error', {
-      req_id: req.id,
+      req_id: requestId,
       method: req.method,
       path: req.originalUrl || req.path,
       ...payload,
@@ -127,7 +129,12 @@ function errorHandler(err, req, res, next) {
 
   // Ensure safe fallback response to the client.
   // We explicitly avoid leaking internal stack traces or database errors.
-  res.status(500).json({ error: 'internal_error', req_id: req.id });
+  /** @type {{error: string, req_id: unknown, message?: string}} */
+  const response = { error: errorCode, req_id: requestId };
+  if (isClientError && err?.expose !== false && payload.message) {
+    response.message = payload.message;
+  }
+  res.status(status).json(response);
 }
 
 module.exports = errorHandler;

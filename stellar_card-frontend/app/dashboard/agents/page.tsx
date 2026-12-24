@@ -27,6 +27,7 @@ export default function AgentsPage() {
   const groups = useAgentGroups();
   const [query, setQuery] = useState('');
   const [stateFilter, setStateFilter] = useState<'all' | AgentStateName>('all');
+  const [sortBy, setSortBy] = useState<'name' | 'activity' | 'spend'>('name');
   const [groupFilter, setGroupFilter] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [now] = useState(() => Date.now());
@@ -73,8 +74,12 @@ export default function AgentsPage() {
         );
       });
     }
-    return list;
-  }, [agents, query, stateFilter, groupFilter, groups]);
+    return [...list].sort((left, right) => {
+      if (sortBy === 'activity') return parseTimestamp(right.last_used_at) - parseTimestamp(left.last_used_at);
+      if (sortBy === 'spend') return parseFloat(right.total_spent_usdc) - parseFloat(left.total_spent_usdc);
+      return (left.label || '').localeCompare(right.label || '');
+    });
+  }, [agents, query, stateFilter, groupFilter, groups, sortBy]);
 
   const STATE_COUNTS: Record<'all' | AgentStateName, number> = {
     all: agents.length,
@@ -130,6 +135,11 @@ export default function AgentsPage() {
             {AGENT_STATE_LABEL[s]}
           </FilterChip>
         ))}
+        <select aria-label="Sort agents" value={sortBy} onChange={(event) => setSortBy(event.target.value as typeof sortBy)} style={{ padding: '0.5rem', background: 'var(--surface-2)', color: 'var(--fg)', border: '1px solid var(--border)', borderRadius: 6, fontFamily: 'var(--font-mono)', fontSize: '0.7rem' }}>
+          <option value="name">Sort: name</option>
+          <option value="activity">Sort: recent activity</option>
+          <option value="spend">Sort: total spend</option>
+        </select>
       </div>
 
       {uniqueGroups.length > 0 && (

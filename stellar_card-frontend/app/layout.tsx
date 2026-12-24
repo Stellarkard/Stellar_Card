@@ -2,6 +2,7 @@ import type { Metadata, Viewport } from 'next';
 import { Fraunces, IBM_Plex_Sans, IBM_Plex_Mono } from 'next/font/google';
 import { headers } from 'next/headers';
 import { MarketingChrome } from '@/app/components/MarketingChrome';
+import { OfflineBanner } from '@/app/components/OfflineBanner';
 import './globals.css';
 
 // Typography system. The marketing + docs surface runs Fraunces for
@@ -228,6 +229,7 @@ export default async function RootLayout({
         }}
       >
         {isStatusSubdomain ? children : <MarketingChrome>{children}</MarketingChrome>}
+        <OfflineBanner />
       </body>
     </html>
   );

@@ -31,8 +31,10 @@ require('../helpers/env');
 
 const { describe, it, beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
+const crypto = require('crypto');
 const { v4: uuidv4 } = require('uuid');
-const { db, resetDb, createTestKey } = require('../helpers/app');
+const bcrypt = require('bcryptjs');
+const db = require('../../src/db');
 
 const {
   handlePayment,
@@ -42,6 +44,34 @@ const {
   _setFulfillment,
   _resetTestHooks,
 } = require('../../src/payment-handler');
+
+/** Minimal test helper: create an API key directly in the DB. */
+async function createTestKey({ label = 'test-agent' } = {}) {
+  const rawKey = `stellar_card_${crypto.randomBytes(24).toString('hex')}`;
+  const keyHash = await bcrypt.hash(rawKey, 4);
+  const id = uuidv4();
+  const webhookSecret = `whsec_${crypto.randomBytes(32).toString('hex')}`;
+  const keyPrefix = rawKey.slice(9, 21);
+  db.prepare(
+    `INSERT INTO api_keys (id, key_hash, key_prefix, label, webhook_secret)
+     VALUES (?, ?, ?, ?, ?)`,
+  ).run(id, keyHash, keyPrefix, label, webhookSecret);
+  return { id, key: rawKey, webhookSecret };
+}
+
+/** Wipe test data between cases. */
+function resetDb() {
+  for (const tbl of [
+    'orders', 'api_keys', 'idempotency_keys', 'webhook_queue',
+    'unmatched_payments', 'sessions', 'users', 'auth_codes',
+    'audit_log', 'alert_rules', 'alert_firings', 'webhook_deliveries',
+  ]) {
+    db.prepare(`DELETE FROM ${tbl}`).run();
+  }
+  for (const tbl of ['policy_decisions', 'approval_requests', 'agent_claims', 'stellar_dead_letter']) {
+    try { db.prepare(`DELETE FROM ${tbl}`).run(); } catch (_) { /* table may not exist */ }
+  }
+}
 
 // ── F1-payment-handler: safeErrorMessage ────────────────────────────────────
 

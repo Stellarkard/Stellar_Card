@@ -620,6 +620,15 @@ if (process.env.NODE_ENV !== 'test') {
 app.use(corsDenial);
 app.use(notFound);
 
+app.use((req, res) => {
+  res.status(404).json({
+    error: 'not_found',
+    message: 'The requested endpoint does not exist.',
+    req_id: req.id,
+  });
+});
+
+// ── Terminal error chain ──────────────────────────────────────────────────────
 // Issue #29: Sentry's error handler must be mounted after all routes but
 // before the app's own errorHandler, so it can capture the error and then
 // call next(err) to hand off to errorHandler for the actual response —
@@ -627,7 +636,10 @@ app.use(notFound);
 // previously dead code.
 app.use(sentryErrorHandler());
 
-// Standardized global error handler
+// Standardized global error handler. Owns every error response shape,
+// including the structured 403 for a CORS-rejected origin — cors() throws
+// on a disallowed origin and errorHandler turns that into
+// `{ error: 'forbidden', message: 'Origin not allowed' }`.
 app.use(errorHandler);
 
 module.exports = app;
