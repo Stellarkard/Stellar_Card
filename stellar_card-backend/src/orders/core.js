@@ -11,7 +11,23 @@
 // approval and sandbox-delivered insert shapes in api/orders.js use
 // different column subsets and don't benefit from sharing with MPP.
 
+const { v4: uuidv4 } = require('uuid');
 const db = require('../db');
+const { assertSafeUrl } = require('../lib/ssrf');
+const { checkPolicy, recordDecision } = require('../policy');
+const { usdToXlm } = require('../payments/xlm-price');
+const { sealCard } = require('../lib/card-vault');
+
+// Batch order constraints — aligned with single-order bounds in api/orders.js.
+const MAX_BATCH_ORDERS = 50;
+const MIN_ORDER_USDC = 0.01;
+const MAX_ORDER_USDC = 10000;
+const MAX_METADATA_JSON_BYTES = 8 * 1024;
+const MAX_WEBHOOK_URL_CHARS = 2048;
+const AMOUNT_USDC_SHAPE = /^\d+(\.\d{1,2})?$/;
+const MCC_SHAPE = /^\d{4}$/;
+const IN_FLIGHT_STATUSES_SQL = `('pending_payment','ordering','refund_pending','awaiting_approval')`;
+const DEFAULT_USDC_ISSUER = 'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN';
 
 /**
  * @typedef {object} InsertPendingPaymentOrderOpts
@@ -33,25 +49,28 @@ const db = require('../db');
  * multi-statement atomicity.
  *
  * @param {InsertPendingPaymentOrderOpts} opts
+ * @param {import('better-sqlite3').Database} [database]
  */
-function insertPendingPaymentOrder(opts) {
+function insertPendingPaymentOrder(opts, database = db) {
   const source = opts.source ?? 'v1_orders';
-  db.prepare(
-    `INSERT INTO orders (id, status, amount_usdc, expected_xlm_amount, api_key_id,
-                         webhook_url, metadata, vcc_payment_json, request_id, source)
-     VALUES (@id, 'pending_payment', @amount_usdc, @expected_xlm_amount, @api_key_id,
-             @webhook_url, @metadata, @vcc_payment_json, @request_id, @source)`,
-  ).run({
-    id: opts.id,
-    amount_usdc: opts.amount_usdc,
-    expected_xlm_amount: opts.expected_xlm_amount,
-    api_key_id: opts.api_key_id,
-    webhook_url: opts.webhook_url,
-    metadata: opts.metadata,
-    vcc_payment_json: opts.vcc_payment_json,
-    request_id: opts.request_id,
-    source,
-  });
+  database
+    .prepare(
+      `INSERT INTO orders (id, status, amount_usdc, expected_xlm_amount, api_key_id,
+                           webhook_url, metadata, vcc_payment_json, request_id, source)
+       VALUES (@id, 'pending_payment', @amount_usdc, @expected_xlm_amount, @api_key_id,
+               @webhook_url, @metadata, @vcc_payment_json, @request_id, @source)`,
+    )
+    .run({
+      id: opts.id,
+      amount_usdc: opts.amount_usdc,
+      expected_xlm_amount: opts.expected_xlm_amount,
+      api_key_id: opts.api_key_id,
+      webhook_url: opts.webhook_url,
+      metadata: opts.metadata,
+      vcc_payment_json: opts.vcc_payment_json,
+      request_id: opts.request_id,
+      source,
+    });
 }
 
 // ── Order lifecycle finite state machine ─────────────────────────────────
@@ -140,8 +159,883 @@ function transitionOrder({ id, from, to, now }) {
   return result.changes === 1;
 }
 
+// ── Batch order creation ─────────────────────────────────────────────────
+
+/**
+ * Parse a decimal USDC string into integer cents to avoid IEEE-754 drift
+ * when summing up to MAX_BATCH_ORDERS amounts against spend limits.
+ *
+ * @param {string|number} value
+ * @returns {number}
+ */
+function toCents(value) {
+  const parsed = typeof value === 'number' ? value : parseFloat(String(value));
+  if (!Number.isFinite(parsed)) return NaN;
+  return Math.round(parsed * 100);
+}
+
+/**
+ * Format integer cents back into a fixed 2-decimal USDC string.
+ *
+ * @param {number} cents
+ * @returns {string}
+ */
+function formatCents(cents) {
+  return (cents / 100).toFixed(2);
+}
+
+/**
+ * Compute committed/remaining budget for an api_key row using integer cents.
+ * Matches the in-flight status definition used by POST /v1/orders.
+ *
+ * @param {any} apiKey
+ * @param {import('better-sqlite3').Database} database
+ */
+function computeBudget(apiKey, database) {
+  const settledCents = toCents(apiKey.total_spent_usdc || '0');
+  const limitCents =
+    apiKey.spend_limit_usdc !== null &&
+    apiKey.spend_limit_usdc !== undefined &&
+    apiKey.spend_limit_usdc !== ''
+      ? toCents(apiKey.spend_limit_usdc)
+      : null;
+  const inFlightRow = /** @type {any} */ (
+    database
+      .prepare(
+        `SELECT COALESCE(SUM(CAST(amount_usdc AS REAL)), 0) AS total
+         FROM orders
+         WHERE api_key_id = ? AND status IN ${IN_FLIGHT_STATUSES_SQL}`,
+      )
+      .get(apiKey.id)
+  );
+  const inFlightCents = toCents(inFlightRow?.total || 0);
+  const committedCents = settledCents + inFlightCents;
+  return {
+    spent_usdc: formatCents(settledCents),
+    in_flight_usdc: formatCents(inFlightCents),
+    committed_usdc: formatCents(committedCents),
+    limit_usdc: limitCents !== null && Number.isFinite(limitCents) ? formatCents(limitCents) : null,
+    remaining_usdc:
+      limitCents !== null && Number.isFinite(limitCents)
+        ? formatCents(Math.max(0, limitCents - committedCents))
+        : null,
+  };
+}
+
+/**
+ * @typedef {object} BatchOrderValidationError
+ * @property {number} index
+ * @property {string} error
+ * @property {string} [field]
+ * @property {string} [rule]
+ * @property {string} message
+ */
+
+/**
+ * @typedef {object} ValidatedBatchOrder
+ * @property {number} index
+ * @property {number} amount
+ * @property {number} amountCents
+ * @property {string} amountStr
+ * @property {string|null} webhookUrl
+ * @property {string|null} metadataStr
+ * @property {string|null} mcc
+ * @property {string|null} note
+ */
+
+/**
+ * Validate a single order specification from a batch request.
+ * Safe to invoke in parallel via Promise.all — the only async step is
+ * the SSRF DNS check on webhook_url.
+ *
+ * @param {unknown} spec
+ * @param {number} index
+ * @param {{ validateUrl: (url: string) => Promise<unknown> }} deps
+ * @returns {Promise<{ ok: true, value: ValidatedBatchOrder } | { ok: false, errors: BatchOrderValidationError[] }>}
+ */
+async function validateBatchOrderItem(spec, index, { validateUrl }) {
+  /** @type {BatchOrderValidationError[]} */
+  const errors = [];
+
+  if (!spec || typeof spec !== 'object' || Array.isArray(spec)) {
+    return {
+      ok: false,
+      errors: [
+        {
+          index,
+          field: 'order',
+          error: 'invalid_order',
+          message: 'Order specification must be a JSON object',
+        },
+      ],
+    };
+  }
+
+  const item = /** @type {Record<string, unknown>} */ (spec);
+
+  // amount_usdc — non-coercing string matching integer cents shape & bounds.
+  let amount = NaN;
+  let amountCents = NaN;
+  let amountStr = '';
+  const rawAmount = item.amount_usdc;
+  if (typeof rawAmount !== 'string' || !AMOUNT_USDC_SHAPE.test(rawAmount.trim())) {
+    errors.push({
+      index,
+      field: 'amount_usdc',
+      error: 'invalid_amount',
+      message: 'amount_usdc must be a decimal with at most 2 decimal places (e.g. "10.00")',
+    });
+  } else {
+    amount = parseFloat(rawAmount.trim());
+    if (!Number.isFinite(amount) || amount <= 0) {
+      errors.push({
+        index,
+        field: 'amount_usdc',
+        error: 'invalid_amount',
+        message: 'amount_usdc must be a positive number',
+      });
+    } else if (amount < MIN_ORDER_USDC) {
+      errors.push({
+        index,
+        field: 'amount_usdc',
+        error: 'invalid_amount',
+        message: `amount_usdc must be at least $${MIN_ORDER_USDC.toFixed(2)}`,
+      });
+    } else if (amount > MAX_ORDER_USDC) {
+      errors.push({
+        index,
+        field: 'amount_usdc',
+        error: 'invalid_amount',
+        message: `amount_usdc cannot exceed $${MAX_ORDER_USDC.toFixed(2)}`,
+      });
+    } else {
+      amountCents = Math.round(amount * 100);
+      amountStr = String(amount);
+    }
+  }
+
+  // webhook_url — optional string, bounded length, async SSRF check.
+  /** @type {string|null} */
+  let webhookUrl = null;
+  if (item.webhook_url !== undefined && item.webhook_url !== null) {
+    if (typeof item.webhook_url !== 'string') {
+      errors.push({
+        index,
+        field: 'webhook_url',
+        error: 'invalid_webhook_url',
+        message: 'webhook_url must be a string',
+      });
+    } else if (item.webhook_url.length > MAX_WEBHOOK_URL_CHARS) {
+      errors.push({
+        index,
+        field: 'webhook_url',
+        error: 'invalid_webhook_url',
+        message: `webhook_url must be at most ${MAX_WEBHOOK_URL_CHARS} characters`,
+      });
+    } else if (item.webhook_url.length > 0) {
+      try {
+        await validateUrl(item.webhook_url);
+        webhookUrl = item.webhook_url;
+      } catch (err) {
+        errors.push({
+          index,
+          field: 'webhook_url',
+          error: 'invalid_webhook_url',
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  }
+
+  // metadata — optional plain JSON object within serialized byte budget.
+  /** @type {string|null} */
+  let metadataStr = null;
+  if (item.metadata !== undefined) {
+    if (typeof item.metadata !== 'object' || item.metadata === null || Array.isArray(item.metadata)) {
+      errors.push({
+        index,
+        field: 'metadata',
+        error: 'invalid_metadata',
+        message: 'metadata must be a JSON object',
+      });
+    } else {
+      try {
+        const serialized = JSON.stringify(item.metadata);
+        if (serialized === undefined) {
+          errors.push({
+            index,
+            field: 'metadata',
+            error: 'invalid_metadata',
+            message: 'metadata could not be serialized',
+          });
+        } else if (Buffer.byteLength(serialized, 'utf8') > MAX_METADATA_JSON_BYTES) {
+          errors.push({
+            index,
+            field: 'metadata',
+            error: 'invalid_metadata',
+            message: `metadata serialized size must be at most ${MAX_METADATA_JSON_BYTES} bytes`,
+          });
+        } else {
+          metadataStr = serialized;
+        }
+      } catch {
+        errors.push({
+          index,
+          field: 'metadata',
+          error: 'invalid_metadata',
+          message: 'metadata could not be serialized',
+        });
+      }
+    }
+  }
+
+  // mcc — optional 4-digit merchant category code (full org blocklist checked in policy step).
+  /** @type {string|null} */
+  let mcc = null;
+  if (item.mcc !== undefined && item.mcc !== null) {
+    if (typeof item.mcc !== 'string' || !MCC_SHAPE.test(item.mcc)) {
+      errors.push({
+        index,
+        field: 'mcc',
+        error: 'invalid_mcc',
+        message: 'Merchant category must be a 4-digit code',
+      });
+    } else {
+      mcc = item.mcc;
+    }
+  }
+
+  const note =
+    typeof item.note === 'string' && item.note.length > 0 ? item.note.slice(0, 1000) : null;
+
+  if (errors.length > 0) {
+    return { ok: false, errors };
+  }
+
+  return {
+    ok: true,
+    value: {
+      index,
+      amount,
+      amountCents,
+      amountStr,
+      webhookUrl,
+      metadataStr,
+      mcc,
+      note,
+    },
+  };
+}
+
+/**
+ * Validate and insert a batch of orders atomically in a single SQLite
+ * transaction.
+ *
+ * Guarantees:
+ *   - Rejects batches outside [1, MAX_BATCH_ORDERS].
+ *   - Validates every order specification in parallel (including async
+ *     SSRF DNS checks on webhook_url). If any item is invalid, no orders
+ *     are written and all item errors are returned.
+ *   - Enforces the client's total spend_limit_usdc and daily policy limit
+ *     against the combined batch total inside the BEGIN IMMEDIATE write
+ *     transaction, eliminating TOCTOU races with concurrent requests.
+ *   - Evaluates per-order policy rules and inserts every order (plus any
+ *     approval_requests / policy_decisions rows) in a single transaction so
+ *     any failure rolls back the entire batch.
+ *
+ * @param {object} opts
+ * @param {string} opts.apiKeyId
+ * @param {unknown} opts.orders
+ * @param {string|null} [opts.requestId]
+ * @param {string} [opts.usdcIssuer]
+ * @param {string|undefined} [opts.receiverContractId]
+ * @param {number} [opts.approvalTtlMinutes]
+ * @param {object} [opts.deps]
+ * @param {import('better-sqlite3').Database} [opts.deps.database]
+ * @param {(url: string) => Promise<unknown>} [opts.deps.validateUrl]
+ * @param {(amountUsd: string) => Promise<string>} [opts.deps.quoteXlm]
+ * @param {typeof checkPolicy} [opts.deps.checkOrderPolicy]
+ * @param {typeof recordDecision} [opts.deps.logPolicyDecision]
+ * @param {(card: { number: string, cvv: string, expiry: string, brand: string }) => { number: string, cvv: string, expiry: string, brand: string }} [opts.deps.sealCardFn]
+ */
+async function createBatchOrders(opts) {
+  const {
+    apiKeyId,
+    orders,
+    requestId = null,
+    usdcIssuer = process.env.STELLAR_USDC_ISSUER || DEFAULT_USDC_ISSUER,
+    receiverContractId = process.env.RECEIVER_CONTRACT_ID,
+    approvalTtlMinutes = parseInt(process.env.APPROVAL_TTL_MINUTES || '120', 10),
+    deps = {},
+  } = opts;
+
+  const database = deps.database || db;
+  const validateUrl = deps.validateUrl || assertSafeUrl;
+  const quoteXlm = deps.quoteXlm || usdToXlm;
+  const checkOrderPolicy = deps.checkOrderPolicy || checkPolicy;
+  const logPolicyDecision = deps.logPolicyDecision || recordDecision;
+  const sealCardFn = deps.sealCardFn || sealCard;
+  const batchId = uuidv4();
+
+  // ── 1. Batch envelope validation ───────────────────────────────────────
+  if (!Array.isArray(orders)) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'invalid_batch',
+      message: 'orders must be an array of order specifications',
+      batch_id: batchId,
+      total_amount_usdc: '0.00',
+      created_order_ids: [],
+      orders: [],
+      errors: [
+        {
+          index: -1,
+          field: 'orders',
+          error: 'invalid_batch',
+          message: 'orders must be an array of order specifications',
+        },
+      ],
+      summary: { total: 0, created: 0, failed: 1, awaiting_approval: 0 },
+    };
+  }
+
+  if (orders.length === 0) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'invalid_batch',
+      message: 'orders must contain at least 1 order specification',
+      batch_id: batchId,
+      total_amount_usdc: '0.00',
+      created_order_ids: [],
+      orders: [],
+      errors: [
+        {
+          index: -1,
+          field: 'orders',
+          error: 'invalid_batch',
+          message: 'orders must contain at least 1 order specification',
+        },
+      ],
+      summary: { total: 0, created: 0, failed: 1, awaiting_approval: 0 },
+    };
+  }
+
+  if (orders.length > MAX_BATCH_ORDERS) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'batch_size_exceeded',
+      message: `Batch size cannot exceed ${MAX_BATCH_ORDERS} orders`,
+      batch_id: batchId,
+      total_amount_usdc: '0.00',
+      created_order_ids: [],
+      orders: [],
+      errors: [
+        {
+          index: -1,
+          field: 'orders',
+          error: 'batch_size_exceeded',
+          message: `Batch size (${orders.length}) exceeds maximum of ${MAX_BATCH_ORDERS} orders`,
+        },
+      ],
+      summary: { total: orders.length, created: 0, failed: orders.length, awaiting_approval: 0 },
+    };
+  }
+
+  // ── 2. Parallel per-order validation (async SSRF DNS checks run concurrently)
+  const validationResults = await Promise.all(
+    orders.map((spec, index) => validateBatchOrderItem(spec, index, { validateUrl })),
+  );
+
+  /** @type {ValidatedBatchOrder[]} */
+  const validItems = [];
+  /** @type {BatchOrderValidationError[]} */
+  const validationErrors = [];
+  for (const result of validationResults) {
+    if (result.ok) validItems.push(result.value);
+    else validationErrors.push(...result.errors);
+  }
+
+  if (validationErrors.length > 0) {
+    const failedIndices = new Set(validationErrors.map((e) => e.index));
+    return {
+      ok: false,
+      status: 400,
+      error: 'validation_failed',
+      message: `Batch rejected: ${failedIndices.size} of ${orders.length} order(s) failed validation. No orders were created.`,
+      batch_id: batchId,
+      total_amount_usdc: '0.00',
+      created_order_ids: [],
+      orders: [],
+      errors: validationErrors,
+      summary: {
+        total: orders.length,
+        created: 0,
+        failed: failedIndices.size,
+        awaiting_approval: 0,
+      },
+    };
+  }
+
+  // Pre-check key mode to skip live XLM price lookups for sandbox keys.
+  // The authoritative key read still happens inside the DB transaction below.
+  const keyPreview = /** @type {any} */ (
+    database.prepare(`SELECT id, mode FROM api_keys WHERE id = ?`).get(apiKeyId)
+  );
+  if (!keyPreview) {
+    return {
+      ok: false,
+      status: 404,
+      error: 'key_not_found',
+      message: 'API key not found',
+      batch_id: batchId,
+      total_amount_usdc: '0.00',
+      created_order_ids: [],
+      orders: [],
+      errors: [
+        { index: -1, error: 'key_not_found', message: 'API key not found' },
+      ],
+      summary: { total: orders.length, created: 0, failed: orders.length, awaiting_approval: 0 },
+    };
+  }
+
+  // ── 3. Async XLM quotes BEFORE entering the synchronous SQLite transaction ─
+  /** @type {(string|null)[]} */
+  let xlmQuotes;
+  if (keyPreview.mode === 'sandbox') {
+    xlmQuotes = validItems.map(() => null);
+  } else {
+    xlmQuotes = await Promise.all(
+      validItems.map(async (item) => {
+        try {
+          return await quoteXlm(item.amountStr);
+        } catch (err) {
+          console.warn(
+            `[orders.batch] XLM price lookup failed for index ${item.index}: ${
+              err instanceof Error ? err.message : String(err)
+            }`,
+          );
+          return null;
+        }
+      }),
+    );
+  }
+
+  const totalBatchCents = validItems.reduce((sum, item) => sum + item.amountCents, 0);
+  const totalBatchStr = formatCents(totalBatchCents);
+  const ttlMs = Math.max(5, Number.isFinite(approvalTtlMinutes) ? approvalTtlMinutes : 120) * 60 * 1000;
+
+  // ── 4. Atomic DB transaction: limits, policy, inserts, audit trail ─────────
+  const runBatchTxn = database.transaction(() => {
+    const apiKey = /** @type {any} */ (
+      database.prepare(`SELECT * FROM api_keys WHERE id = ?`).get(apiKeyId)
+    );
+    if (!apiKey) {
+      return {
+        ok: false,
+        status: 404,
+        error: 'key_not_found',
+        message: 'API key not found',
+        batch_id: batchId,
+        total_amount_usdc: totalBatchStr,
+        created_order_ids: [],
+        orders: [],
+        errors: [{ index: -1, error: 'key_not_found', message: 'API key not found' }],
+        summary: { total: orders.length, created: 0, failed: orders.length, awaiting_approval: 0 },
+      };
+    }
+
+    if (apiKey.suspended) {
+      return {
+        ok: false,
+        status: 403,
+        error: 'policy_blocked',
+        rule: 'suspended',
+        message: 'This agent is suspended by the account owner.',
+        batch_id: batchId,
+        total_amount_usdc: totalBatchStr,
+        created_order_ids: [],
+        orders: [],
+        errors: [
+          {
+            index: -1,
+            error: 'policy_blocked',
+            rule: 'suspended',
+            message: 'This agent is suspended by the account owner.',
+          },
+        ],
+        summary: { total: orders.length, created: 0, failed: orders.length, awaiting_approval: 0 },
+      };
+    }
+
+    // Total batch spend_limit_usdc check (settled + in-flight + batch total).
+    if (
+      apiKey.spend_limit_usdc !== null &&
+      apiKey.spend_limit_usdc !== undefined &&
+      apiKey.spend_limit_usdc !== ''
+    ) {
+      const limitCents = toCents(apiKey.spend_limit_usdc);
+      if (!Number.isFinite(limitCents) || limitCents < 0) {
+        return {
+          ok: false,
+          status: 403,
+          error: 'policy_blocked',
+          rule: 'policy_corrupt_spend_limit',
+          message: 'Account spend limit is misconfigured — contact support.',
+          batch_id: batchId,
+          total_amount_usdc: totalBatchStr,
+          created_order_ids: [],
+          orders: [],
+          errors: [
+            {
+              index: -1,
+              error: 'policy_blocked',
+              rule: 'policy_corrupt_spend_limit',
+              message: 'Account spend limit is misconfigured — contact support.',
+            },
+          ],
+          summary: { total: orders.length, created: 0, failed: orders.length, awaiting_approval: 0 },
+        };
+      }
+      const settledCents = toCents(apiKey.total_spent_usdc || '0');
+      const inFlightRow = /** @type {any} */ (
+        database
+          .prepare(
+            `SELECT COALESCE(SUM(CAST(amount_usdc AS REAL)), 0) AS total
+             FROM orders
+             WHERE api_key_id = ? AND status IN ${IN_FLIGHT_STATUSES_SQL}`,
+          )
+          .get(apiKey.id)
+      );
+      const inFlightCents = toCents(inFlightRow?.total || 0);
+      if (settledCents + inFlightCents + totalBatchCents > limitCents) {
+        const msg =
+          `Batch total $${totalBatchStr} exceeds remaining spend limit ` +
+          `(limit: $${formatCents(limitCents)}, settled: $${formatCents(settledCents)}, in_flight: $${formatCents(inFlightCents)}).`;
+        return {
+          ok: false,
+          status: 403,
+          error: 'spend_limit_exceeded',
+          message: msg,
+          limit: formatCents(limitCents),
+          spent: formatCents(settledCents),
+          in_flight: formatCents(inFlightCents),
+          requested: totalBatchStr,
+          batch_id: batchId,
+          total_amount_usdc: totalBatchStr,
+          created_order_ids: [],
+          orders: [],
+          errors: [{ index: -1, error: 'spend_limit_exceeded', message: msg }],
+          summary: { total: orders.length, created: 0, failed: orders.length, awaiting_approval: 0 },
+        };
+      }
+    }
+
+    // Total batch policy_daily_limit_usdc check (spent today + batch total).
+    if (
+      apiKey.policy_daily_limit_usdc !== null &&
+      apiKey.policy_daily_limit_usdc !== undefined &&
+      apiKey.policy_daily_limit_usdc !== ''
+    ) {
+      const dailyLimitCents = toCents(apiKey.policy_daily_limit_usdc);
+      if (!Number.isFinite(dailyLimitCents) || dailyLimitCents < 0) {
+        const msg = 'Account policy (daily limit) is misconfigured — contact support.';
+        return {
+          ok: false,
+          status: 403,
+          error: 'policy_blocked',
+          rule: 'policy_corrupt_daily',
+          message: msg,
+          batch_id: batchId,
+          total_amount_usdc: totalBatchStr,
+          created_order_ids: [],
+          orders: [],
+          errors: [{ index: -1, error: 'policy_blocked', rule: 'policy_corrupt_daily', message: msg }],
+          summary: { total: orders.length, created: 0, failed: orders.length, awaiting_approval: 0 },
+        };
+      }
+      const dailyRow = /** @type {any} */ (
+        database
+          .prepare(
+            `SELECT COALESCE(SUM(CAST(amount_usdc AS REAL)), 0) AS total
+             FROM orders
+             WHERE api_key_id = ?
+               AND status NOT IN ('expired', 'rejected')
+               AND date(created_at) = date('now')`,
+          )
+          .get(apiKey.id)
+      );
+      const spentTodayCents = toCents(dailyRow?.total || 0);
+      if (spentTodayCents + totalBatchCents > dailyLimitCents) {
+        const msg =
+          `Daily limit of $${formatCents(dailyLimitCents)} would be exceeded. ` +
+          `Spent today: $${formatCents(spentTodayCents)}, batch requested: $${totalBatchStr}.`;
+        return {
+          ok: false,
+          status: 403,
+          error: 'policy_blocked',
+          rule: 'daily_limit_exceeded',
+          message: msg,
+          batch_id: batchId,
+          total_amount_usdc: totalBatchStr,
+          created_order_ids: [],
+          orders: [],
+          errors: [
+            {
+              index: -1,
+              error: 'policy_blocked',
+              rule: 'daily_limit_exceeded',
+              message: msg,
+            },
+          ],
+          summary: { total: orders.length, created: 0, failed: orders.length, awaiting_approval: 0 },
+        };
+      }
+    }
+
+    // Per-order policy evaluation (non-persisting pass first so any block rejects
+    // the entire batch before writing any rows).
+    /** @type {Array<{ decision: string, rule: string, reason: string }>} */
+    const policyResults = [];
+    /** @type {BatchOrderValidationError[]} */
+    const policyErrors = [];
+    for (const item of validItems) {
+      const policyOpts = /** @type {{ persist: boolean, mcc?: string }} */ ({ persist: false });
+      if (item.mcc !== null) policyOpts.mcc = item.mcc;
+      const decision = checkOrderPolicy(apiKey.id, item.amountStr, policyOpts);
+      policyResults.push(decision);
+      if (decision.decision === 'blocked') {
+        policyErrors.push({
+          index: item.index,
+          error: 'policy_blocked',
+          rule: decision.rule,
+          message: decision.reason,
+        });
+      }
+    }
+
+    if (policyErrors.length > 0) {
+      const failedIndices = new Set(policyErrors.map((e) => e.index));
+      return {
+        ok: false,
+        status: 403,
+        error: 'policy_blocked',
+        rule: policyErrors[0].rule,
+        message: `Batch rejected: ${failedIndices.size} order(s) blocked by account policy. No orders were created.`,
+        batch_id: batchId,
+        total_amount_usdc: totalBatchStr,
+        created_order_ids: [],
+        orders: [],
+        errors: policyErrors,
+        summary: {
+          total: orders.length,
+          created: 0,
+          failed: failedIndices.size,
+          awaiting_approval: 0,
+        },
+      };
+    }
+
+    // All validations and policy checks passed — insert every order atomically.
+    /** @type {string[]} */
+    const createdOrderIds = [];
+    /** @type {any[]} */
+    const createdOrders = [];
+    /** @type {Array<{ approvalId: string, orderId: string, amountUsdc: string, reason: string }>} */
+    const approvalNotifications = [];
+    let awaitingApprovalCount = 0;
+
+    for (let i = 0; i < validItems.length; i++) {
+      const item = validItems[i];
+      const policyResult = policyResults[i];
+      const xlmAmount = xlmQuotes[i];
+      const id = uuidv4();
+
+      if (policyResult.decision === 'pending_approval') {
+        database
+          .prepare(
+            `INSERT INTO orders (id, status, amount_usdc, api_key_id, webhook_url, metadata, request_id)
+             VALUES (@id, 'awaiting_approval', @amount_usdc, @api_key_id, @webhook_url, @metadata, @request_id)`,
+          )
+          .run({
+            id,
+            amount_usdc: item.amountStr,
+            api_key_id: apiKey.id,
+            webhook_url: item.webhookUrl,
+            metadata: item.metadataStr,
+            request_id: requestId,
+          });
+
+        const approvalId = uuidv4();
+        const expiresAt = new Date(Date.now() + ttlMs).toISOString();
+        database
+          .prepare(
+            `INSERT INTO approval_requests (id, api_key_id, order_id, amount_usdc, agent_note, expires_at)
+             VALUES (@id, @api_key_id, @order_id, @amount_usdc, @agent_note, @expires_at)`,
+          )
+          .run({
+            id: approvalId,
+            api_key_id: apiKey.id,
+            order_id: id,
+            amount_usdc: item.amountStr,
+            agent_note: item.note,
+            expires_at: expiresAt,
+          });
+
+        logPolicyDecision(
+          apiKey.id,
+          id,
+          item.amountStr,
+          'pending_approval',
+          policyResult.rule,
+          policyResult.reason,
+        );
+
+        awaitingApprovalCount += 1;
+        createdOrderIds.push(id);
+        createdOrders.push({
+          index: item.index,
+          order_id: id,
+          status: 'awaiting_approval',
+          phase: 'awaiting_approval',
+          approval_request_id: approvalId,
+          amount_usdc: item.amountStr,
+          message: policyResult.reason,
+          expires_at: expiresAt,
+        });
+        approvalNotifications.push({
+          approvalId,
+          orderId: id,
+          amountUsdc: item.amountStr,
+          reason: policyResult.reason,
+        });
+      } else if (apiKey.mode === 'sandbox') {
+        const sealed = sealCardFn({
+          number: '4111111111111111',
+          cvv: '123',
+          expiry: '12/99',
+          brand: 'Visa',
+        });
+        database
+          .prepare(
+            `INSERT INTO orders (id, status, amount_usdc, api_key_id, webhook_url, metadata, request_id,
+                                 card_number, card_cvv, card_expiry, card_brand)
+             VALUES (@id, 'delivered', @amount_usdc, @api_key_id, @webhook_url, @metadata, @request_id,
+                     @num, @cvv, @expiry, @brand)`,
+          )
+          .run({
+            id,
+            amount_usdc: item.amountStr,
+            api_key_id: apiKey.id,
+            webhook_url: item.webhookUrl,
+            metadata: item.metadataStr,
+            request_id: requestId,
+            num: sealed.number,
+            cvv: sealed.cvv,
+            expiry: sealed.expiry,
+            brand: sealed.brand,
+          });
+
+        logPolicyDecision(
+          apiKey.id,
+          id,
+          item.amountStr,
+          'approved',
+          policyResult.rule,
+          policyResult.reason,
+        );
+
+        createdOrderIds.push(id);
+        createdOrders.push({
+          index: item.index,
+          order_id: id,
+          status: 'delivered',
+          phase: 'ready',
+          amount_usdc: item.amountStr,
+          sandbox: true,
+          card: { number: '4111111111111111', cvv: '123', expiry: '12/99', brand: 'Visa' },
+        });
+      } else {
+        const contractPayment = {
+          type: 'soroban_contract',
+          contract_id: receiverContractId,
+          order_id: id,
+          usdc: { amount: item.amountStr, asset: `USDC:${usdcIssuer}` },
+          ...(xlmAmount && { xlm: { amount: xlmAmount } }),
+        };
+        insertPendingPaymentOrder(
+          {
+            id,
+            amount_usdc: item.amountStr,
+            expected_xlm_amount: xlmAmount || null,
+            api_key_id: apiKey.id,
+            webhook_url: item.webhookUrl,
+            metadata: item.metadataStr,
+            vcc_payment_json: JSON.stringify(contractPayment),
+            request_id: requestId,
+          },
+          database,
+        );
+
+        logPolicyDecision(
+          apiKey.id,
+          id,
+          item.amountStr,
+          'approved',
+          policyResult.rule,
+          policyResult.reason,
+        );
+
+        createdOrderIds.push(id);
+        createdOrders.push({
+          index: item.index,
+          order_id: id,
+          status: 'pending_payment',
+          phase: 'awaiting_payment',
+          amount_usdc: item.amountStr,
+          payment: contractPayment,
+          poll_url: `/v1/orders/${id}`,
+        });
+      }
+    }
+
+    const freshKey = /** @type {any} */ (
+      database.prepare(`SELECT * FROM api_keys WHERE id = ?`).get(apiKeyId)
+    );
+    const budget = computeBudget(freshKey, database);
+    const allAwaitingApproval =
+      createdOrders.length > 0 && awaitingApprovalCount === createdOrders.length;
+
+    return {
+      ok: true,
+      status: allAwaitingApproval ? 202 : 201,
+      batch_id: batchId,
+      total_amount_usdc: totalBatchStr,
+      created_order_ids: createdOrderIds,
+      orders: createdOrders,
+      errors: [],
+      summary: {
+        total: orders.length,
+        created: createdOrderIds.length,
+        failed: 0,
+        awaiting_approval: awaitingApprovalCount,
+      },
+      budget,
+      _approvalNotifications: approvalNotifications,
+      _keyLabel: apiKey.label,
+    };
+  });
+
+  return runBatchTxn();
+}
+
 module.exports = {
   insertPendingPaymentOrder,
+  createBatchOrders,
+  validateBatchOrderItem,
+  MAX_BATCH_ORDERS,
   ORDER_TRANSITIONS,
   InvalidOrderTransitionError,
   canTransition,

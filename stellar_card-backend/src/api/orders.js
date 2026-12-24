@@ -25,7 +25,7 @@ const { checkPolicy, recordDecision } = require('../policy');
 const { usdToXlm } = require('../payments/xlm-price');
 const { sendApprovalEmail, sendSpendAlertEmail } = require('../lib/email');
 const { event: bizEvent } = require('../lib/logger');
-const { insertPendingPaymentOrder } = require('../orders/core');
+const { insertPendingPaymentOrder, createBatchOrders, MAX_BATCH_ORDERS } = require('../orders/core');
 const { auditLog } = require('../lib/audit');
 const vccClient = require('../vcc-client');
 const { requireScope } = require('../middleware/requireAuth');
@@ -847,6 +847,84 @@ router.post('/', requireScope('orders:create'), orderCreateLimiter, validateCrea
       throw new AppError(500, 'internal_error');
   }
 }));
+
+// Batch order body envelope schema. Individual order specs are validated
+// in parallel inside createBatchOrders so the response can return every
+// failing index at once rather than stopping at the first Zod issue.
+const CreateBatchOrdersBody = z
+  .object({
+    orders: z.unknown(),
+  })
+  .passthrough();
+
+const validateCreateBatchOrders = validate({
+  body: CreateBatchOrdersBody,
+});
+
+// POST /orders/batch — create up to MAX_BATCH_ORDERS orders atomically.
+// Mounted at /v1/orders/batch (which has a dedicated 500kb body parser in app.js).
+router.post('/batch', orderCreateLimiter, validateCreateBatchOrders, async (req, res, next) => {
+  try {
+    if (isFrozen()) {
+      return res.status(503).json({
+        error: 'service_temporarily_unavailable',
+        message: 'Card fulfillment is temporarily suspended. Please try again later.',
+      });
+    }
+
+    const result = await createBatchOrders({
+      apiKeyId: req.apiKey.id,
+      orders: req.body.orders,
+      requestId: req.id || null,
+    });
+
+    const { _approvalNotifications, _keyLabel, status, ok, ...responseBody } = result;
+
+    if (!ok) {
+      bizEvent('orders.batch_rejected', {
+        api_key_id: req.apiKey.id,
+        batch_id: responseBody.batch_id,
+        error: responseBody.error,
+        total: responseBody.summary?.total ?? 0,
+        failed: responseBody.summary?.failed ?? 0,
+      });
+      return res.status(status).json(responseBody);
+    }
+
+    // Fire post-commit notifications out-of-band so SMTP / Discord never
+    // hold the SQLite write lock.
+    if (Array.isArray(_approvalNotifications)) {
+      for (const note of _approvalNotifications) {
+        notifyOwnerApprovalNeeded({
+          approvalId: note.approvalId,
+          orderId: note.orderId,
+          amountUsdc: note.amountUsdc,
+          apiKeyId: req.apiKey.id,
+          keyLabel: _keyLabel,
+          reason: note.reason,
+        });
+      }
+    }
+
+    const totalAmount = parseFloat(responseBody.total_amount_usdc);
+    if (Number.isFinite(totalAmount) && totalAmount > 0) {
+      checkSpendAlert(req.apiKey.id, totalAmount).catch(() => {});
+    }
+
+    bizEvent('orders.batch_created', {
+      api_key_id: req.apiKey.id,
+      batch_id: responseBody.batch_id,
+      created: responseBody.summary.created,
+      awaiting_approval: responseBody.summary.awaiting_approval,
+      total_amount_usdc: responseBody.total_amount_usdc,
+      max_batch_orders: MAX_BATCH_ORDERS,
+    });
+
+    return res.status(status).json(responseBody);
+  } catch (err) {
+    return next(err);
+  }
+});
 
 // GET /orders — list agent's own orders.
 // Audit A-19: supports `since_created_at` / `since_updated_at` ISO-8601
