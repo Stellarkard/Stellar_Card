@@ -46,12 +46,16 @@ function compareValues(a: unknown, b: unknown, column: SortColumn): number {
   return String(a ?? '').localeCompare(String(b ?? ''));
 }
 
-export function sortOrders<T extends Record<string, unknown>>(
+// `T extends object`, not `Record<string, unknown>`: an interface such as
+// `Order` has no index signature, so the stricter constraint rejected real
+// order rows and degraded their type to Record<string, unknown> downstream.
+export function sortOrders<T extends object>(
   rows: T[],
   column: SortColumn | null,
   order: SortOrder | null,
 ): T[] {
   if (!column || !order) return rows;
   const factor = order === 'desc' ? -1 : 1;
-  return [...rows].sort((ra, rb) => factor * compareValues(ra[column], rb[column], column));
+  const valueOf = (row: T) => (row as Record<string, unknown>)[column];
+  return [...rows].sort((ra, rb) => factor * compareValues(valueOf(ra), valueOf(rb), column));
 }
