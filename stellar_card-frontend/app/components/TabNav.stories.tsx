@@ -66,3 +66,24 @@ export const Compact: Story = {
     ],
   },
 };
+
+/** Sync mode: the selected tab is kept in ?tab=, and changing tabs does not reload the page. */
+export const QuerySync: Story = {
+  args: {
+    label: 'Settings sections',
+    syncParam: 'tab',
+    tabs: [
+      { value: 'profile', href: '/dashboard/settings', label: 'Profile' },
+      { value: 'billing', href: '/dashboard/settings', label: 'Billing', badge: 2 },
+      { value: 'team', href: '/dashboard/settings', label: 'Team' },
+    ],
+  },
+  parameters: {
+    docs: {
+      description: {
+        story:
+          'Use the arrow keys or click a tab. The URL becomes ?tab=<value> without a page reload. Wrap the page in <Suspense> when you use this mode on a prerendered route.',
+      },
+    },
+  },
+};
