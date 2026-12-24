@@ -471,23 +471,20 @@ describe('_sanitizeBreadcrumbUrl', () => {
 
 describe('_classifyUrl', () => {
   it('classifies VCC API calls', () => {
-    assert.equal(
-      sentry._classifyUrl('https://vcc.ctx.com/api/jobs/invoice'),
-      'http.vcc',
-    );
+    assert.equal(sentry._classifyUrl('https://vcc.ctx.com/api/jobs/invoice'), 'http.vcc');
   });
 
   it('classifies Horizon calls', () => {
     assert.equal(
       sentry._classifyUrl('https://horizon-testnet.stellar.org/accounts/G123'),
-      'http.horizon',
+      'stellar.horizon',
     );
   });
 
   it('classifies Soroban RPC calls as horizon', () => {
     assert.equal(
       sentry._classifyUrl('https://soroban-rpc.testnet.stellar.gateway.fm'),
-      'http.horizon',
+      'stellar.horizon',
     );
   });
 
