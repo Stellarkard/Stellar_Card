@@ -1289,6 +1289,38 @@ applyMigration(35, () => {
   `);
 });
 
+// Migration 36: daily summary metrics (#631). Creates daily_stats if it is
+// missing, then adds the new columns to a table created by migration 33.
+// Migration 33 is skipped on a fresh database (applyMigration only runs a
+// version above the current maximum, and 35 is registered earlier in this
+// file), so this migration cannot assume the table exists. Rows written
+// before the new columns keep the defaults: zero counts and a NULL latency.
+applyMigration(36, () => {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS daily_stats (
+      date            TEXT PRIMARY KEY,
+      total_orders    INTEGER NOT NULL DEFAULT 0,
+      total_volume    TEXT NOT NULL DEFAULT '0',
+      total_fees      TEXT NOT NULL DEFAULT '0',
+      computed_at     TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_daily_stats_date ON daily_stats(date DESC);
+  `);
+  const cols = /** @type {any[]} */ (db.prepare(`PRAGMA table_info(daily_stats)`).all());
+  const have = new Set(cols.map((c) => c.name));
+  const adds = [
+    ['total_xlm_volume', `TEXT NOT NULL DEFAULT '0'`],
+    ['delivered_count', 'INTEGER NOT NULL DEFAULT 0'],
+    ['failed_count', 'INTEGER NOT NULL DEFAULT 0'],
+    ['refund_count', 'INTEGER NOT NULL DEFAULT 0'],
+    ['card_count', 'INTEGER NOT NULL DEFAULT 0'],
+    ['avg_fulfillment_seconds', 'REAL'],
+  ];
+  for (const [name, type] of adds) {
+    if (!have.has(name)) db.prepare(`ALTER TABLE daily_stats ADD COLUMN ${name} ${type}`).run();
+  }
+});
+
 /**
  * Cursor-based (keyset) variant of listOrders.  Accepts an optional
  * `startingAfter` decoded cursor ({ created_at, id }) that anchors the query

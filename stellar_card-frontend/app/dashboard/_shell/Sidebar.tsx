@@ -295,6 +295,8 @@ export function Sidebar() {
                 <Link
                   key={item.href}
                   href={item.href}
+                  // Screen readers announce the current page from this attribute.
+                  aria-current={active ? 'page' : undefined}
                   style={{
                     display: 'flex',
                     alignItems: 'center',
@@ -305,6 +307,9 @@ export function Sidebar() {
                     fontWeight: active ? 600 : 500,
                     color: active ? 'var(--fg)' : 'var(--fg-muted)',
                     background: active ? 'var(--surface)' : 'transparent',
+                    // A left bar plus the surface colour keeps the active item
+                    // distinct without relying on colour alone.
+                    borderLeft: active ? '3px solid var(--fg)' : '3px solid transparent',
                     textDecoration: 'none',
                     transition: 'background 120ms, color 120ms',
                   }}

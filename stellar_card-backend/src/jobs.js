@@ -1754,7 +1754,6 @@ async function syncCardBalancesGuarded() {
 }
 
 // ── Interval registry ─────────────────────────────────────────────────────────
-=======
 
 // ── Nightly daily-stats job (issue #1008) ────────────────────────────────────
 //
@@ -1793,9 +1792,30 @@ async function runDailyStats() {
       `daily-stats computed date=${result.date} orders=${result.total_orders} ` +
         `volume=${result.total_volume} fees=${result.total_fees}`,
     );
+    await sendDailyStatsEmail(result);
   } catch (err) {
     log(`daily-stats error: ${err instanceof Error ? err.message : String(err)}`);
     reportSchedulerError(err, 'runDailyStats');
+  }
+}
+
+// The email is sent after the row is stored, so a failed send never loses the
+// stats. A failure here is reported on its own and does not fail the job.
+async function sendDailyStatsEmail(result) {
+  const { dailyStatsRecipients, formatDailyStatsEmail } = require('./lib/stats');
+  const recipients = dailyStatsRecipients();
+  if (recipients.length === 0) {
+    log('daily-stats email skipped: no DAILY_STATS_EMAIL_TO or CARDS402_PLATFORM_OWNER_EMAIL set');
+    return;
+  }
+  try {
+    const { sendAlertEmail } = require('./lib/email');
+    const { subject, body } = formatDailyStatsEmail(result);
+    await sendAlertEmail({ to: recipients.join(','), subject, body });
+    log(`daily-stats email sent date=${result.date} recipients=${recipients.length}`);
+  } catch (err) {
+    log(`daily-stats email error: ${err instanceof Error ? err.message : String(err)}`);
+    reportSchedulerError(err, 'runDailyStats.email');
   }
 }
 
@@ -1874,7 +1894,6 @@ function startJobs() {
   _jobIntervals.push(setInterval(syncCardBalancesGuarded, CARD_BALANCE_SYNC_INTERVAL_MS));
 
   log('background jobs started');
-=======
 }
 
 // Cancel every interval started by startJobs(). Called from the

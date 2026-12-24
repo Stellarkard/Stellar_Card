@@ -49,7 +49,6 @@ const SCRYPT_KEYLEN = 32;
 // (32 MiB) is too small for N=32768, r=8 (~32 MiB + overhead), so raise
 // it explicitly.
 const SCRYPT_MAXMEM = 64 * 1024 * 1024;
-=======
 
 // Adversarial audit F1-secret-box (2026-04-15): strict regex for the
 // "already sealed" idempotency check in seal(). The previous impl
