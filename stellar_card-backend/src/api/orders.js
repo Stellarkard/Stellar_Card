@@ -508,6 +508,22 @@ router.post('/', requireScope('orders:create'), orderCreateLimiter, validateCrea
 
   // Shape, range, and size are already guaranteed by validateCreateOrder.
   const { amount_usdc, webhook_url, metadata } = req.body;
+  const rawAddress = req.body.billing_address || req.body.address;
+  if (rawAddress !== undefined) {
+    try {
+      const normalizedAddress = normalizeCardholderAddress(rawAddress, {
+        issuingPolicy: req.body.issuing_policy,
+      });
+      req.body.billing_address = normalizedAddress;
+    } catch (err) {
+      return res.status(400).json({
+        error: 'invalid_billing_address',
+        message: err.message,
+        invalid_fields: err.invalidFields || ['address'],
+        field_errors: err.fieldErrors,
+      });
+    }
+  }
   const amount = parseFloat(amount_usdc);
 
   // Reachability, on the other hand, is not a shape check: it resolves
