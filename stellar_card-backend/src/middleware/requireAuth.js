@@ -78,4 +78,24 @@ function requireAuth(req, res, next) {
   next();
 }
 
+/**
+ * Allow the request only if the API key that authenticated it holds `scope`.
+ * Session requests carry no API key and are not governed by key scopes, so
+ * they pass through. Must run after the API key auth middleware.
+ * @param {string} scope
+ */
+function requireScope(scope) {
+  return function requireScopeMiddleware(req, res, next) {
+    const key = /** @type {any} */ (req).apiKey;
+    if (!key) return next();
+    if (Array.isArray(key.scopes) && key.scopes.includes(scope)) return next();
+    return res.status(403).json({
+      error: 'INSUFFICIENT_SCOPE',
+      message: `This API key lacks the required scope: ${scope}`,
+      required_scope: scope,
+    });
+  };
+}
+
 module.exports = requireAuth;
+module.exports.requireScope = requireScope;
