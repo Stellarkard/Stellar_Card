@@ -1274,6 +1274,11 @@ async function checkAgentFundingStatus() {
   const { emit: emitBusEvent } = require('./lib/event-bus');
   const base = horizonBase();
   for (const row of awaiting) {
+    // Issue #632: captured before the attempt so both the success path and
+    // the catch below can record a `stellar.horizon` breadcrumb with an
+    // accurate duration.
+    const horizonStartedAt = Date.now();
+    const horizonUrl = `${base}/accounts/${row.wallet_public_key}`;
     try {
       // 5-second per-wallet timeout. Without this, a single slow /
       // dead Horizon response blocks the entire awaiting_funding
@@ -1282,8 +1287,19 @@ async function checkAgentFundingStatus() {
       // only stretch one funding refresh tick by (num_awaiting × 5s)
       // worst case, and the guarded wrapper above won't stack
       // executions if the tick runs long.
-      const res = await fetch(`${base}/accounts/${row.wallet_public_key}`, {
+      const res = await fetch(horizonUrl, {
         signal: AbortSignal.timeout(5000),
+      });
+
+      // Issue #632: one crumb per wallet check. Only the first 8 characters
+      // of the account id are recorded — the same preview the funding
+      // alerts use — so the trail stays useful for triage without carrying
+      // a full account key into Sentry.
+      sentryConfig.addHttpBreadcrumb({
+        method: 'GET',
+        url: `${base}/accounts/${(row.wallet_public_key || '').slice(0, 8)}`,
+        status: res.status,
+        startMs: horizonStartedAt,
       });
       if (!res.ok) {
         // F2-funding: differentiate 404 (expected "wallet unactivated")
@@ -1358,6 +1374,15 @@ async function checkAgentFundingStatus() {
       // Transient Horizon failure (network, timeout, JSON parse) —
       // retry next tick. These also participate in the outage alert
       // dedup so a persistent DNS failure doesn't spam.
+      //
+      // Issue #632: recorded with no status code, which the recorder maps
+      // to `error` level, so a request that never completed is visible in
+      // the breadcrumb trail rather than only in the alert log.
+      sentryConfig.addHttpBreadcrumb({
+        method: 'GET',
+        url: `${base}/accounts/${(row.wallet_public_key || '').slice(0, 8)}`,
+        startMs: horizonStartedAt,
+      });
       if (!_horizonOutageAlerted) {
         _horizonOutageAlerted = true;
         logger.event('funding.horizon_error', {
@@ -1580,10 +1605,7 @@ async function runDatabaseBackup() {
 // Firing on every tick where balance is zero would spam the agent with
 // duplicate notifications for a card that's been empty for days.
 const CARD_BALANCE_SYNC_WINDOW_DAYS = 30;
-const CARD_BALANCE_SYNC_BATCH_SIZE = parseInt(
-  process.env.CARD_BALANCE_SYNC_BATCH_SIZE || '50',
-  10,
-);
+const CARD_BALANCE_SYNC_BATCH_SIZE = parseInt(process.env.CARD_BALANCE_SYNC_BATCH_SIZE || '50', 10);
 
 /**
  * Fetch authoritative balances for a batch of card ids from the VCC
@@ -1754,7 +1776,6 @@ async function syncCardBalancesGuarded() {
 }
 
 // ── Interval registry ─────────────────────────────────────────────────────────
-=======
 
 // ── Nightly daily-stats job (issue #1008) ────────────────────────────────────
 //
@@ -1785,17 +1806,36 @@ async function runDailyStats() {
   try {
     const { computeDailyStats } = require('./lib/stats');
     // Aggregate yesterday (the day that just finished at midnight).
-    const yesterday = new Date(Date.now() - 24 * 60 * 60 * 1000)
-      .toISOString()
-      .slice(0, 10);
+    const yesterday = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
     const result = computeDailyStats(yesterday);
     log(
       `daily-stats computed date=${result.date} orders=${result.total_orders} ` +
         `volume=${result.total_volume} fees=${result.total_fees}`,
     );
+    await sendDailyStatsEmail(result);
   } catch (err) {
     log(`daily-stats error: ${err instanceof Error ? err.message : String(err)}`);
     reportSchedulerError(err, 'runDailyStats');
+  }
+}
+
+// The email is sent after the row is stored, so a failed send never loses the
+// stats. A failure here is reported on its own and does not fail the job.
+async function sendDailyStatsEmail(result) {
+  const { dailyStatsRecipients, formatDailyStatsEmail } = require('./lib/stats');
+  const recipients = dailyStatsRecipients();
+  if (recipients.length === 0) {
+    log('daily-stats email skipped: no DAILY_STATS_EMAIL_TO or CARDS402_PLATFORM_OWNER_EMAIL set');
+    return;
+  }
+  try {
+    const { sendAlertEmail } = require('./lib/email');
+    const { subject, body } = formatDailyStatsEmail(result);
+    await sendAlertEmail({ to: recipients.join(','), subject, body });
+    log(`daily-stats email sent date=${result.date} recipients=${recipients.length}`);
+  } catch (err) {
+    log(`daily-stats email error: ${err instanceof Error ? err.message : String(err)}`);
+    reportSchedulerError(err, 'runDailyStats.email');
   }
 }
 
@@ -1874,7 +1914,6 @@ function startJobs() {
   _jobIntervals.push(setInterval(syncCardBalancesGuarded, CARD_BALANCE_SYNC_INTERVAL_MS));
 
   log('background jobs started');
-=======
 }
 
 // Cancel every interval started by startJobs(). Called from the
