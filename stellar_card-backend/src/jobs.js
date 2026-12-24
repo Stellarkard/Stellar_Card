@@ -1143,20 +1143,23 @@ function pruneExpiredAgentClaims() {
   if (result.changes > 0) log(`pruned ${result.changes} stale agent claim(s)`);
 }
 
-// Purge expired MPP agent payment challenges. The in-process TTL worker in
-// src/mpp/challenge.js handles the steady-state sweep; this sub-job is the
-// belt-and-braces pass that runs on the scheduler tick so a challenge can
-// never outlive its 15-minute TTL even if the worker was never started (or
-// died). purgeExpiredChallenges() is idempotent and returns the number of
-// entries removed from the in-memory store.
-function pruneExpiredMppChallenges() {
-  const { purgeExpiredChallenges } = require('./mpp/challenge');
-  const purged = purgeExpiredChallenges();
-  if (purged > 0) {
-    log(`pruned ${purged} expired MPP challenge(s)`);
-    logger.event('mpp.challenges_purged', { count: purged, via: 'scheduler' });
+// Prune expired, unredeemed MPP payment challenges older than 24 hours and
+// associated unredeemed authorization nonces (#608). Runs periodically on an
+// hourly schedule and on the main reconciler tick.
+function pruneExpiredMppChallenges(options) {
+  const { pruneExpiredChallenges } = require('./mpp/challenge');
+  const result = pruneExpiredChallenges(options);
+  if (result.deleted > 0 || result.noncesPruned > 0) {
+    log(
+      `pruned ${result.deleted} expired MPP challenge(s) and ${result.noncesPruned} auth nonce(s)`,
+    );
+    logger.event('mpp.challenges_purged', {
+      count: result.deleted,
+      nonces_pruned: result.noncesPruned,
+      via: 'scheduler',
+    });
   }
-  return purged;
+  return result;
 }
 
 // Delete webhook_deliveries rows older than WEBHOOK_LOG_RETENTION_DAYS
@@ -1912,6 +1915,22 @@ function startJobs() {
   );
   syncCardBalancesGuarded();
   _jobIntervals.push(setInterval(syncCardBalancesGuarded, CARD_BALANCE_SYNC_INTERVAL_MS));
+
+  // Hourly MPP challenge cleanup (#608) — prunes expired, unredeemed payment
+  // challenges older than 24h in bounded batches plus associated auth nonces.
+  const MPP_CHALLENGE_CLEANUP_INTERVAL_MS = parsePositiveMs(
+    'MPP_CHALLENGE_CLEANUP_INTERVAL_MS',
+    60 * 60 * 1000,
+  );
+  _jobIntervals.push(
+    setInterval(() => {
+      try {
+        pruneExpiredMppChallenges();
+      } catch (err) {
+        log(`MPP challenge cleanup error: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }, MPP_CHALLENGE_CLEANUP_INTERVAL_MS),
+  );
 
   log('background jobs started');
 }
