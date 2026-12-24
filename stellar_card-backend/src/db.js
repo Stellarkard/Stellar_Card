@@ -1109,9 +1109,18 @@ applyMigration(35, () => {
   `);
 });
 
+// Migration 36: per-key permission scopes (#629). NULL means a legacy key
+// that keeps full access; see src/lib/api-key-scopes.js.
+applyMigration(36, () => {
+  const cols = /** @type {any[]} */ (db.prepare(`PRAGMA table_info(api_keys)`).all());
+  if (!cols.some((c) => c.name === 'scopes')) {
+    db.prepare(`ALTER TABLE api_keys ADD COLUMN scopes TEXT`).run();
+  }
+});
+
 // EXPECTED_SCHEMA_VERSION must match the last `applyMigration(N)` call
 // above. Bump it in lock-step with any new migration.
-const EXPECTED_SCHEMA_VERSION = 35;
+const EXPECTED_SCHEMA_VERSION = 36;
 const actualVersion = getSchemaVersion();
 if (actualVersion > EXPECTED_SCHEMA_VERSION) {
   console.error(
@@ -1278,6 +1287,38 @@ applyMigration(35, () => {
     CREATE INDEX IF NOT EXISTS idx_orders_status_created ON orders(status, created_at);
     CREATE INDEX IF NOT EXISTS idx_orders_agent_created  ON orders(agent_id, created_at);
   `);
+});
+
+// Migration 36: daily summary metrics (#631). Creates daily_stats if it is
+// missing, then adds the new columns to a table created by migration 33.
+// Migration 33 is skipped on a fresh database (applyMigration only runs a
+// version above the current maximum, and 35 is registered earlier in this
+// file), so this migration cannot assume the table exists. Rows written
+// before the new columns keep the defaults: zero counts and a NULL latency.
+applyMigration(36, () => {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS daily_stats (
+      date            TEXT PRIMARY KEY,
+      total_orders    INTEGER NOT NULL DEFAULT 0,
+      total_volume    TEXT NOT NULL DEFAULT '0',
+      total_fees      TEXT NOT NULL DEFAULT '0',
+      computed_at     TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_daily_stats_date ON daily_stats(date DESC);
+  `);
+  const cols = /** @type {any[]} */ (db.prepare(`PRAGMA table_info(daily_stats)`).all());
+  const have = new Set(cols.map((c) => c.name));
+  const adds = [
+    ['total_xlm_volume', `TEXT NOT NULL DEFAULT '0'`],
+    ['delivered_count', 'INTEGER NOT NULL DEFAULT 0'],
+    ['failed_count', 'INTEGER NOT NULL DEFAULT 0'],
+    ['refund_count', 'INTEGER NOT NULL DEFAULT 0'],
+    ['card_count', 'INTEGER NOT NULL DEFAULT 0'],
+    ['avg_fulfillment_seconds', 'REAL'],
+  ];
+  for (const [name, type] of adds) {
+    if (!have.has(name)) db.prepare(`ALTER TABLE daily_stats ADD COLUMN ${name} ${type}`).run();
+  }
 });
 
 /**

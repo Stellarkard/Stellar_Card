@@ -6,6 +6,19 @@ import { OfflineBanner } from '@/app/components/OfflineBanner';
 import { SIDEBAR_INIT_SCRIPT } from '@/app/dashboard/_lib/sidebarState';
 import './globals.css';
 
+// Mirrors loadTheme() in app/dashboard/_ui/theme.ts: unknown or missing values
+// fall back to dark, and 'system' follows prefers-color-scheme.
+const THEME_INIT_SCRIPT = `(function () {
+  try {
+    var stored = localStorage.getItem('stellar_card.theme');
+    var theme = stored === 'light' || stored === 'dark' ? stored
+      : stored === 'system'
+        ? (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark')
+        : 'dark';
+    document.documentElement.setAttribute('data-theme', theme);
+  } catch (e) {}
+})();`;
+
 // Typography system. The marketing + docs surface runs Fraunces for
 // display and IBM Plex Sans for body. The dashboard also picks up Plex
 // Sans by inheritance and Plex Mono for every place it currently uses
@@ -217,6 +230,13 @@ export default async function RootLayout({
           dangerouslySetInnerHTML={{
             __html: JSON.stringify([jsonLdOrg, jsonLdSite]),
           }}
+        />
+        {/* Apply the stored theme before first paint (issue #852) so a light
+            or system preference does not flash dark. Reads the same storage
+            key as app/dashboard/_ui/theme.ts. Any error leaves the CSS default. */}
+        <script
+          nonce={nonce}
+          dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }}
         />
       </head>
       <body

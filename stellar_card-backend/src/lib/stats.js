@@ -195,12 +195,23 @@ const PLATFORM_FEE_RATE = parseFloat(process.env.PLATFORM_FEE_RATE || '0.01');
 function computeDailyStats(date) {
   const target = date || new Date().toISOString().slice(0, 10);
 
+  // Orders are bucketed by created_at, the same as the rest of this file.
+  // Latency is approximate: updated_at stands in for the delivery time
+  // because orders have no delivered_at column.
   const row = /** @type {any} */ (
     db
       .prepare(
         `SELECT
           COUNT(*) AS total_orders,
-          COALESCE(SUM(CASE WHEN status = 'delivered' THEN CAST(amount_usdc AS REAL) ELSE 0 END), 0) AS volume
+          COALESCE(SUM(CASE WHEN status = 'delivered' THEN CAST(amount_usdc AS REAL) ELSE 0 END), 0) AS volume,
+          COALESCE(SUM(CASE WHEN status = 'delivered' AND payment_asset IN ('xlm', 'xlm_soroban')
+                            THEN CAST(payment_xlm_amount AS REAL) ELSE 0 END), 0) AS xlm_volume,
+          COALESCE(SUM(CASE WHEN status = 'delivered' THEN 1 ELSE 0 END), 0) AS delivered_count,
+          COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) AS failed_count,
+          COALESCE(SUM(CASE WHEN status = 'refunded' THEN 1 ELSE 0 END), 0) AS refund_count,
+          COALESCE(SUM(CASE WHEN status = 'delivered' AND card_number IS NOT NULL THEN 1 ELSE 0 END), 0) AS card_count,
+          AVG(CASE WHEN status = 'delivered' AND fulfillment_started_at IS NOT NULL
+                   THEN (julianday(updated_at) - julianday(fulfillment_started_at)) * 86400 END) AS avg_latency
         FROM orders
         WHERE date(created_at) = ?`,
       )
@@ -209,22 +220,69 @@ function computeDailyStats(date) {
 
   const volume = parseFloat(row.volume) || 0;
   const fees = volume * PLATFORM_FEE_RATE;
+  const xlmVolume = parseFloat(row.xlm_volume) || 0;
+  const avgLatency = row.avg_latency === null ? null : Math.round(row.avg_latency);
 
   const result = {
     date: target,
     total_orders: row.total_orders,
     total_volume: volume.toFixed(6),
     total_fees: fees.toFixed(6),
+    total_xlm_volume: xlmVolume.toFixed(7),
+    delivered_count: row.delivered_count,
+    failed_count: row.failed_count,
+    refund_count: row.refund_count,
+    card_count: row.card_count,
+    avg_fulfillment_seconds: avgLatency,
   };
 
-  db
-    .prepare(
-      `INSERT OR REPLACE INTO daily_stats (date, total_orders, total_volume, total_fees, computed_at)
+  db.prepare(
+    `INSERT OR REPLACE INTO daily_stats (date, total_orders, total_volume, total_fees, computed_at)
        VALUES (?, ?, ?, ?, datetime('now'))`,
-    )
-    .run(result.date, result.total_orders, result.total_volume, result.total_fees);
+  ).run(result.date, result.total_orders, result.total_volume, result.total_fees);
 
   return result;
+}
+
+/**
+ * Who receives the daily summary email. DAILY_STATS_EMAIL_TO takes a
+ * comma-separated list. If it is unset, fall back to the platform owner so
+ * a deployment gets the email without extra config.
+ *
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {string[]}  Empty when nobody is configured.
+ */
+function dailyStatsRecipients(env = process.env) {
+  const raw = env.DAILY_STATS_EMAIL_TO || env.CARDS402_PLATFORM_OWNER_EMAIL || '';
+  return raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+/**
+ * Plain-text subject and body for the daily summary email.
+ *
+ * @param {ReturnType<typeof computeDailyStats>} result
+ * @returns {{ subject: string, body: string }}
+ */
+function formatDailyStatsEmail(result) {
+  const latency =
+    result.avg_fulfillment_seconds === null ? 'n/a' : `${result.avg_fulfillment_seconds}s`;
+  const body = [
+    `Daily summary for ${result.date} (UTC, orders created that day)`,
+    '',
+    `Orders: ${result.total_orders}`,
+    `Delivered: ${result.delivered_count}`,
+    `Failed: ${result.failed_count}`,
+    `Refunded: ${result.refund_count}`,
+    `Cards issued: ${result.card_count}`,
+    `USDC volume: ${result.total_volume}`,
+    `XLM volume: ${result.total_xlm_volume}`,
+    `Platform fees (informational): ${result.total_fees}`,
+    `Average fulfillment latency: ${latency}`,
+  ].join('\n');
+  return { subject: `stellar_card daily summary ${result.date}`, body };
 }
 
 /**
@@ -239,4 +297,44 @@ function getDailyStats(limit = 30) {
   );
 }
 
-module.exports = { getOrderStats, computeDailyStats, getDailyStats };
+// In-memory merchant configuration LRU cache metrics (#602).
+const _merchantCacheMetrics = {
+  hits: 0,
+  misses: 0,
+};
+
+function recordMerchantCacheHit() {
+  _merchantCacheMetrics.hits += 1;
+}
+
+function recordMerchantCacheMiss() {
+  _merchantCacheMetrics.misses += 1;
+}
+
+function getMerchantCacheStats() {
+  const { hits, misses } = _merchantCacheMetrics;
+  const total = hits + misses;
+  return {
+    hits,
+    misses,
+    total,
+    hit_rate: total === 0 ? 0 : Number((hits / total).toFixed(4)),
+  };
+}
+
+function resetMerchantCacheStats() {
+  _merchantCacheMetrics.hits = 0;
+  _merchantCacheMetrics.misses = 0;
+}
+
+module.exports = {
+  getOrderStats,
+  computeDailyStats,
+  getDailyStats,
+  recordMerchantCacheHit,
+  recordMerchantCacheMiss,
+  getMerchantCacheStats,
+  resetMerchantCacheStats,
+  dailyStatsRecipients,
+  formatDailyStatsEmail,
+};

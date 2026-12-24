@@ -10,7 +10,7 @@
 const crypto = require('crypto');
 const { z } = require('zod');
 const db = require('../db');
-const { bizEvent } = require('../lib/logger');
+const { log, event: bizEvent } = require('../lib/logger');
 
 const CHALLENGE_ID_PREFIX = 'mpp_c_';
 const RECEIPT_ID_PREFIX = 'mpp_r_';
@@ -23,13 +23,15 @@ const CHALLENGE_TTL_MS = (() => {
   return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_CHALLENGE_TTL_MS;
 })();
 
+const DEFAULT_PRUNE_MAX_AGE_MS = 24 * 60 * 60 * 1000; // 24 hours
+const DEFAULT_PRUNE_BATCH_SIZE = 500;
+
 // In-memory index of live challenges: id → { createdAt, expiresAt }.
 // Mirrors the DB rows so the cleanup worker and verification path can
 // answer "is this still alive?" without a round-trip. Entries are
 // removed on purge; redeemed rows are dropped from the index too.
 /** @type {Map<string, { createdAt: number, expiresAt: number }>} */
 const activeChallenges = new Map();
-=======
 
 // ── Request validation ───────────────────────────────────────────────────
 // Rejects malformed challenge requests before any row is written. Error
@@ -109,8 +111,7 @@ function generateReceiptId() {
 function createChallenge(opts) {
   const id = generateChallengeId();
   const createdAt = new Date();
-  const ttlMs =
-    Number.isFinite(opts.ttlMs) && opts.ttlMs > 0 ? opts.ttlMs : CHALLENGE_TTL_MS;
+  const ttlMs = Number.isFinite(opts.ttlMs) && opts.ttlMs > 0 ? opts.ttlMs : CHALLENGE_TTL_MS;
   const expiresAt = new Date(createdAt.getTime() + ttlMs);
   db.prepare(
     `INSERT INTO mpp_challenges
@@ -256,11 +257,87 @@ function loadOrderByReceiptId(receiptId) {
  * real orders row).
  */
 function sweepExpiredChallenges() {
-  const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-  const result = db
-    .prepare(`DELETE FROM mpp_challenges WHERE redeemed_at IS NULL AND expires_at < ?`)
-    .run(cutoff);
-  return { deleted: result.changes };
+  const { deleted } = pruneExpiredChallenges();
+  return { deleted };
+}
+
+/**
+ * Prune expired, unredeemed MPP challenges older than `maxAgeMs` (default 24h)
+ * in bounded batches to avoid long table locks, and prune associated unredeemed
+ * authorization nonces and expired entries from the in-memory index (#608).
+ *
+ * @param {{
+ *   now?: Date,
+ *   maxAgeMs?: number,
+ *   batchSize?: number,
+ * }} [options]
+ * @returns {{ deleted: number, noncesPruned: number, batches: number }}
+ */
+function pruneExpiredChallenges(options = {}) {
+  const now = options.now instanceof Date ? options.now : new Date();
+  const maxAgeMs =
+    typeof options.maxAgeMs === 'number' &&
+    Number.isFinite(options.maxAgeMs) &&
+    options.maxAgeMs >= 0
+      ? options.maxAgeMs
+      : DEFAULT_PRUNE_MAX_AGE_MS;
+  const batchSize =
+    typeof options.batchSize === 'number' &&
+    Number.isInteger(options.batchSize) &&
+    options.batchSize > 0
+      ? options.batchSize
+      : DEFAULT_PRUNE_BATCH_SIZE;
+
+  const cutoffMs = now.getTime() - maxAgeMs;
+  const cutoffIso = new Date(cutoffMs).toISOString();
+
+  const deleteBatchStmt = db.prepare(
+    `DELETE FROM mpp_challenges
+     WHERE id IN (
+       SELECT id FROM mpp_challenges
+       WHERE redeemed_at IS NULL AND expires_at < ?
+       LIMIT ?
+     )`,
+  );
+
+  let deleted = 0;
+  let batches = 0;
+  while (true) {
+    const result = deleteBatchStmt.run(cutoffIso, batchSize);
+    if (result.changes === 0) break;
+    deleted += result.changes;
+    batches += 1;
+    if (result.changes < batchSize) break;
+  }
+
+  for (const [id, meta] of activeChallenges) {
+    if (meta.expiresAt < cutoffMs) activeChallenges.delete(id);
+  }
+
+  let noncesPruned = 0;
+  for (const [nonce, meta] of pendingAuthNonces) {
+    if (meta.expiresAt < cutoffMs) {
+      pendingAuthNonces.delete(nonce);
+      noncesPruned += 1;
+    }
+  }
+
+  if (deleted > 0 || noncesPruned > 0) {
+    log('info', 'pruned expired MPP challenges', {
+      deleted,
+      nonces_pruned: noncesPruned,
+      batches,
+      cutoff: cutoffIso,
+    });
+    bizEvent('mpp.challenges_pruned', {
+      deleted,
+      nonces_pruned: noncesPruned,
+      batches,
+      cutoff: cutoffIso,
+    });
+  }
+
+  return { deleted, noncesPruned, batches };
 }
 
 /**
@@ -273,9 +350,7 @@ function sweepExpiredChallenges() {
  */
 function purgeExpiredChallenges(now = new Date()) {
   const nowIso = now.toISOString();
-  const result = db
-    .prepare(`DELETE FROM mpp_challenges WHERE expires_at < ?`)
-    .run(nowIso);
+  const result = db.prepare(`DELETE FROM mpp_challenges WHERE expires_at < ?`).run(nowIso);
   const purged = result.changes;
 
   // Drop matching entries from the in-memory index. Anything already
@@ -336,7 +411,12 @@ module.exports = {
   RECEIPT_ID_PREFIX,
   CHALLENGE_TTL_MS,
   DEFAULT_CHALLENGE_TTL_MS,
+  DEFAULT_PRUNE_MAX_AGE_MS,
+  DEFAULT_PRUNE_BATCH_SIZE,
   activeChallenges,
+  pendingAuthNonces,
+  registerAuthNonce,
+  consumeAuthNonce,
   parseChallengeRequest,
   generateChallengeId,
   generateReceiptId,
@@ -347,6 +427,7 @@ module.exports = {
   attachReceiptId,
   loadOrderByReceiptId,
   sweepExpiredChallenges,
+  pruneExpiredChallenges,
   purgeExpiredChallenges,
   startChallengeCleanupWorker,
   stopChallengeCleanupWorker,

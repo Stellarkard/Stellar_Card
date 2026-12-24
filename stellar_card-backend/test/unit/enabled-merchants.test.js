@@ -3,14 +3,20 @@
 
 require('../helpers/env');
 
-const { describe, it } = require('node:test');
+const { describe, it, beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
 const {
   listEnabledMerchants,
   getEnabledMerchant,
   isMerchantEnabled,
+  invalidateMerchantCache,
+  getMerchantCacheSize,
+  _configureMerchantCache,
+  DEFAULT_CACHE_TTL_MS,
+  DEFAULT_MAX_CACHE_SIZE,
   ENABLED_MERCHANTS,
 } = require('../../src/lib/enabled-merchants');
+const { getMerchantCacheStats, resetMerchantCacheStats } = require('../../src/lib/stats');
 
 describe('enabled-merchants', () => {
   it('exposes at least the Visa eReward card', () => {
@@ -68,5 +74,103 @@ describe('enabled-merchants', () => {
     // not appear in listEnabledMerchants.
     const disabledCount = ENABLED_MERCHANTS.filter((m) => !m.enabled).length;
     assert.equal(listEnabledMerchants().length, ENABLED_MERCHANTS.length - disabledCount);
+  });
+});
+
+describe('enabled-merchants LRU cache (#602)', () => {
+  const knownId = ENABLED_MERCHANTS[0].id;
+  const realDateNow = Date.now;
+
+  beforeEach(() => {
+    _configureMerchantCache();
+    resetMerchantCacheStats();
+  });
+
+  afterEach(() => {
+    Date.now = realDateNow;
+    _configureMerchantCache();
+    resetMerchantCacheStats();
+  });
+
+  it('defaults to 5-minute TTL and 1000-entry max size', () => {
+    assert.equal(DEFAULT_CACHE_TTL_MS, 5 * 60 * 1000);
+    assert.equal(DEFAULT_MAX_CACHE_SIZE, 1000);
+  });
+
+  it('tracks cache misses and hits in stats.js for merchant lookups', () => {
+    const first = getEnabledMerchant(knownId);
+    assert.ok(first);
+    assert.equal(first.id, knownId);
+    assert.equal(getMerchantCacheStats().misses, 1);
+    assert.equal(getMerchantCacheStats().hits, 0);
+
+    const second = getEnabledMerchant(knownId);
+    assert.deepEqual(second, first);
+    assert.equal(isMerchantEnabled(knownId), true);
+    assert.equal(getMerchantCacheStats().misses, 1);
+    assert.equal(getMerchantCacheStats().hits, 2);
+  });
+
+  it('caches listEnabledMerchants and invalidates on invalidateMerchantCache()', () => {
+    const list1 = listEnabledMerchants();
+    assert.equal(list1.length, ENABLED_MERCHANTS.filter((m) => m.enabled).length);
+    assert.equal(getMerchantCacheStats().misses, 1);
+
+    const list2 = listEnabledMerchants();
+    assert.equal(list2.length, list1.length);
+    assert.equal(getMerchantCacheStats().hits, 1);
+
+    invalidateMerchantCache(knownId);
+    listEnabledMerchants();
+    assert.equal(getMerchantCacheStats().misses, 2);
+  });
+
+  it('expires entries automatically after the configured TTL', () => {
+    let now = 1_000_000;
+    Date.now = () => now;
+    _configureMerchantCache({ ttlMs: 5 * 60 * 1000 });
+
+    getEnabledMerchant(knownId);
+    assert.equal(getMerchantCacheStats().misses, 1);
+
+    now += 4 * 60 * 1000;
+    getEnabledMerchant(knownId);
+    assert.equal(getMerchantCacheStats().hits, 1);
+
+    now += 2 * 60 * 1000;
+    getEnabledMerchant(knownId);
+    assert.equal(getMerchantCacheStats().misses, 2);
+  });
+
+  it('evicts the least-recently-used entry when max cache size is reached', () => {
+    _configureMerchantCache({ maxSize: 3 });
+
+    getEnabledMerchant('m-1');
+    getEnabledMerchant('m-2');
+    getEnabledMerchant('m-3');
+    assert.equal(getMerchantCacheSize(), 3);
+
+    getEnabledMerchant('m-1'); // refresh m-1; m-2 is now LRU
+    getEnabledMerchant('m-4'); // evicts m-2
+    assert.equal(getMerchantCacheSize(), 3);
+
+    const missesBefore = getMerchantCacheStats().misses;
+    getEnabledMerchant('m-1');
+    assert.equal(getMerchantCacheStats().misses, missesBefore);
+
+    getEnabledMerchant('m-2');
+    assert.equal(getMerchantCacheStats().misses, missesBefore + 1);
+  });
+
+  it('supports single-entry and full cache invalidation', () => {
+    getEnabledMerchant(knownId);
+    getEnabledMerchant('unknown-id');
+    assert.equal(getMerchantCacheSize(), 2);
+
+    invalidateMerchantCache(knownId);
+    assert.equal(getMerchantCacheSize(), 1);
+
+    invalidateMerchantCache();
+    assert.equal(getMerchantCacheSize(), 0);
   });
 });

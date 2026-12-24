@@ -53,6 +53,31 @@ function captureStreams(fn) {
   return { stdoutLines, stderrLines };
 }
 
+describe('logger — sensitive field redaction', () => {
+  it('redacts API keys, passwords, and card secrets recursively', () => {
+    process.env.NODE_ENV = 'production';
+    delete require.cache[LOGGER_PATH];
+    const { log, _redactDeep } = require('../../src/lib/logger');
+    const result = _redactDeep({
+      api_key: 'secret-api',
+      password: 'secret-password',
+      card_token: 'secret-card',
+      nested: { cvv: '123', safe: 'visible' },
+    });
+    assert.equal(result.api_key, '[REDACTED]');
+    assert.equal(result.password, '[REDACTED]');
+    assert.equal(result.card_token, '[REDACTED]');
+    assert.equal(result.nested.cvv, '[REDACTED]');
+    assert.equal(result.nested.safe, 'visible');
+
+    const { stdoutLines } = captureStreams(() => {
+      log('info', 'redaction', result);
+    });
+    const parsed = JSON.parse(stdoutLines[0]);
+    assert.equal(parsed.api_key, '[REDACTED]');
+  });
+});
+
 describe('logger.log — production mode', () => {
   let prevNodeEnv;
 
@@ -205,13 +230,11 @@ describe('logger — F2 safe JSON serialisation', () => {
 
     assert.equal(stdoutLines.length, 1);
     const parsed = JSON.parse(stdoutLines[0]);
-    // Structural fields survive the fallback.
+    // Structural fields survive and the cycle is rendered safely.
     assert.equal(parsed.event, 'order.fulfilled');
     assert.equal(parsed.type, 'event');
     assert.ok(parsed.ts);
-    // Marker field names the failure.
-    assert.ok(parsed._stringify_error);
-    assert.match(parsed._stringify_error, /[Cc]ircular/);
+    assert.equal(parsed.payload.self, '[Circular]');
   });
 
   it('log() with BigInt field does not throw', () => {

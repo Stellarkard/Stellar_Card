@@ -124,6 +124,11 @@ const KNOWN_ROLES = Object.freeze(['owner', 'admin', 'operator', 'viewer']);
 // lookup — negligible for a startup-time typo check.
 /** @type {readonly string[]} */
 const KNOWN_PERMISSIONS = Object.freeze([
+  'CARDS_READ',
+  'CARDS_CREATE',
+  'TREASURY_TRANSFER',
+  'SETTINGS_WRITE',
+  'AUDIT_READ',
   'dashboard:read',
   'dashboard:update',
   'dashboard:delete',
@@ -144,6 +149,39 @@ const KNOWN_PERMISSIONS = Object.freeze([
   'webhook:read',
   'webhook:test',
 ]);
+
+// Platform sub-account permission names required by the RBAC API.
+const PERMISSIONS = Object.freeze({
+  CARDS_READ: 'CARDS_READ',
+  CARDS_CREATE: 'CARDS_CREATE',
+  TREASURY_TRANSFER: 'TREASURY_TRANSFER',
+  SETTINGS_WRITE: 'SETTINGS_WRITE',
+  AUDIT_READ: 'AUDIT_READ',
+});
+
+const ROLE_PERMISSIONS = Object.freeze({
+  Admin: Object.freeze([
+    PERMISSIONS.CARDS_READ,
+    PERMISSIONS.CARDS_CREATE,
+    PERMISSIONS.TREASURY_TRANSFER,
+    PERMISSIONS.SETTINGS_WRITE,
+    PERMISSIONS.AUDIT_READ,
+  ]),
+  Manager: Object.freeze([
+    PERMISSIONS.CARDS_READ,
+    PERMISSIONS.CARDS_CREATE,
+    PERMISSIONS.AUDIT_READ,
+  ]),
+  Auditor: Object.freeze([PERMISSIONS.CARDS_READ, PERMISSIONS.AUDIT_READ]),
+});
+
+const LEGACY_PERMISSION_ALIASES = Object.freeze({
+  'CARDS_READ': 'card:read',
+  'CARDS_CREATE': 'agent:create',
+  'TREASURY_TRANSFER': 'dashboard:update',
+  'SETTINGS_WRITE': 'settings:update',
+  'AUDIT_READ': 'audit:read',
+});
 
 /**
  * Normalise legacy role values to the current model. The original schema
@@ -170,6 +208,9 @@ function normalizeRole(role) {
   const canonical = role.trim().toLowerCase();
   if (canonical === '') return 'viewer';
   if (canonical === 'user') return 'owner';
+  if (canonical === 'admin') return 'admin';
+  if (canonical === 'manager') return 'operator';
+  if (canonical === 'auditor') return 'viewer';
   if (KNOWN_ROLES.includes(/** @type {Role} */ (canonical))) {
     return /** @type {Role} */ (canonical);
   }
@@ -184,11 +225,31 @@ function normalizeRole(role) {
  * @param {string} permission
  */
 function can(role, permission) {
+  if (!KNOWN_PERMISSIONS.includes(permission)) return false;
+  if (Object.prototype.hasOwnProperty.call(PERMISSIONS, permission)) {
+    const canonicalRole = typeof role === 'string' ? role.trim().toLowerCase() : '';
+    if (canonicalRole === 'admin') return ROLE_PERMISSIONS.Admin.includes(permission);
+    if (canonicalRole === 'manager') return ROLE_PERMISSIONS.Manager.includes(permission);
+    if (canonicalRole === 'auditor') return ROLE_PERMISSIONS.Auditor.includes(permission);
+    if (canonicalRole === 'owner') return true;
+    return false;
+  }
   const normalized = normalizeRole(role);
   const grants = MATRIX[normalized];
   if (!grants) return false;
   if (grants.includes('*')) return true;
   return grants.includes(/** @type {import('./permissions').Permission} */ (permission));
+}
+
+/**
+ * Check fine-grained platform sub-account permissions.
+ * Accepts a user object or a role string for compatibility.
+ * @param {{role?: string}|string|null|undefined} user
+ * @param {string} permission
+ */
+function hasPermission(user, permission) {
+  const role = typeof user === 'string' ? user : user?.role;
+  return can(role, permission);
 }
 
 /**
@@ -231,7 +292,10 @@ module.exports = {
   MATRIX,
   KNOWN_ROLES,
   KNOWN_PERMISSIONS,
+  PERMISSIONS,
+  ROLE_PERMISSIONS,
   normalizeRole,
   can,
+  hasPermission,
   requirePermission,
 };

@@ -27,7 +27,9 @@ const { sendApprovalEmail, sendSpendAlertEmail } = require('../lib/email');
 const { event: bizEvent } = require('../lib/logger');
 const { insertPendingPaymentOrder } = require('../orders/core');
 const { auditLog } = require('../lib/audit');
-const vccClient = require('../vcc/client');
+const vccClient = require('../vcc-client');
+const { requireScope } = require('../middleware/requireAuth');
+const { asyncHandler } = require('../middleware/async-handler');
 
 const router = Router();
 
@@ -463,7 +465,7 @@ function buildBudget(apiKey) {
 // literal `undefined` (not a string), and made
 // `crypto.createHash('sha256').update(undefined)` throw an opaque
 // TypeError — an Express 500 for what is plainly a bad request.
-router.post('/', orderCreateLimiter, validateCreateOrder, asyncHandler(async (req, res, next) => {
+router.post('/', requireScope('orders:create'), orderCreateLimiter, validateCreateOrder, asyncHandler(async (req, res, next) => {
   // Idempotency-Key handling — hardening from the adversarial audit:
   //
   // F2: express parses repeated headers into an array. The previous
@@ -506,6 +508,22 @@ router.post('/', orderCreateLimiter, validateCreateOrder, asyncHandler(async (re
 
   // Shape, range, and size are already guaranteed by validateCreateOrder.
   const { amount_usdc, webhook_url, metadata } = req.body;
+  const rawAddress = req.body.billing_address || req.body.address;
+  if (rawAddress !== undefined) {
+    try {
+      const normalizedAddress = normalizeCardholderAddress(rawAddress, {
+        issuingPolicy: req.body.issuing_policy,
+      });
+      req.body.billing_address = normalizedAddress;
+    } catch (err) {
+      return res.status(400).json({
+        error: 'invalid_billing_address',
+        message: err.message,
+        invalid_fields: err.invalidFields || ['address'],
+        field_errors: err.fieldErrors,
+      });
+    }
+  }
   const amount = parseFloat(amount_usdc);
 
   // Reachability, on the other hand, is not a shape check: it resolves
@@ -843,7 +861,7 @@ router.post('/', orderCreateLimiter, validateCreateOrder, asyncHandler(async (re
 // have no orders" — and a malformed `since_*` value was compared
 // lexically against an ISO column, silently matching everything or
 // nothing.
-router.get('/', orderPollLimiter, validateListOrders, (req, res) => {
+router.get('/', requireScope('orders:read'), orderPollLimiter, validateListOrders, (req, res) => {
   const { status, limit, offset, since_created_at, since_updated_at, starting_after } = req.query;
 
   if (starting_after !== undefined) {
@@ -1022,7 +1040,7 @@ const TERMINAL_STATUSES = new Set([
 // immediately. A tight loop could hit 1000+ opens/sec, hammering
 // SQLite and socket setup without breaching any counter. Using the
 // existing 600/min poll limiter caps that axis correctly.
-router.get('/:id/stream', orderPollLimiter, validateOrderIdParam, (req, res) => {
+router.get('/:id/stream', requireScope('orders:read'), orderPollLimiter, validateOrderIdParam, (req, res) => {
   const orderId = req.params.id;
   const keyId = req.apiKey.id;
 
@@ -1212,7 +1230,7 @@ router.get('/:id/stream', orderPollLimiter, validateOrderIdParam, (req, res) => 
 });
 
 // GET /orders/:id — poll status, returns card details when delivered
-router.get('/:id', orderPollLimiter, validateOrderIdParam, (req, res) => {
+router.get('/:id', requireScope('orders:read'), orderPollLimiter, validateOrderIdParam, (req, res) => {
   const order = /** @type {any} */ (
     db
       .prepare(`SELECT * FROM orders WHERE id = ? AND api_key_id = ?`)

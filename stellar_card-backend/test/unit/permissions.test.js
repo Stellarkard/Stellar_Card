@@ -7,7 +7,37 @@ require('../helpers/env');
 
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
-const { can, normalizeRole, requirePermission } = require('../../src/lib/permissions');
+const {
+  can,
+  normalizeRole,
+  hasPermission,
+  PERMISSIONS,
+  requirePermission,
+} = require('../../src/lib/permissions');
+
+describe('permissions — platform sub-account roles', () => {
+  it('Admin receives every platform permission', () => {
+    for (const permission of Object.values(PERMISSIONS)) {
+      assert.equal(hasPermission({ role: 'Admin' }, permission), true);
+    }
+  });
+
+  it('Manager receives card read/create and audit read', () => {
+    assert.equal(hasPermission({ role: 'Manager' }, PERMISSIONS.CARDS_READ), true);
+    assert.equal(hasPermission({ role: 'Manager' }, PERMISSIONS.CARDS_CREATE), true);
+    assert.equal(hasPermission({ role: 'Manager' }, PERMISSIONS.AUDIT_READ), true);
+    assert.equal(hasPermission({ role: 'Manager' }, PERMISSIONS.TREASURY_TRANSFER), false);
+    assert.equal(hasPermission({ role: 'Manager' }, PERMISSIONS.SETTINGS_WRITE), false);
+  });
+
+  it('Auditor receives only card read and audit read', () => {
+    assert.equal(hasPermission({ role: 'Auditor' }, PERMISSIONS.CARDS_READ), true);
+    assert.equal(hasPermission({ role: 'Auditor' }, PERMISSIONS.AUDIT_READ), true);
+    assert.equal(hasPermission({ role: 'Auditor' }, PERMISSIONS.CARDS_CREATE), false);
+    assert.equal(hasPermission({ role: 'Auditor' }, PERMISSIONS.TREASURY_TRANSFER), false);
+    assert.equal(hasPermission({ role: 'Auditor' }, PERMISSIONS.SETTINGS_WRITE), false);
+  });
+});
 
 describe('permissions.normalizeRole', () => {
   it('keeps known roles unchanged', () => {
@@ -210,7 +240,7 @@ describe('permissions.can', () => {
   });
 
   it('unknown permission strings deny by default (no silent typo escalation)', () => {
-    assert.equal(can('owner', 'bogus:permission'), true); // owner wildcard allows anything
+    assert.equal(can('owner', 'bogus:permission'), false);
     assert.equal(can('admin', 'bogus:permission'), false);
     assert.equal(can('operator', 'bogus:permission'), false);
   });

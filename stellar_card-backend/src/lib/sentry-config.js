@@ -457,14 +457,14 @@ function sentryErrorHandler() {
   return Sentry.Handlers.errorHandler({ shouldHandleError: shouldReportError });
 }
 
-// ── HTTP breadcrumb helpers ───────────────────────────────────────────────────
+// ── Breadcrumb helpers ───────────────────────────────────────────────────────
 //
 // Sentry's Node SDK auto-instruments the built-in `http` module and records
 // outbound requests as breadcrumbs automatically.  The helpers below add an
-// explicit, structured breadcrumb for VCC API calls and Stellar Horizon RPC
-// requests so each has a consistent shape, predictable PII scrubbing, and an
-// accurate duration field that the auto-instrumentation does not always
-// capture.
+// explicit, structured breadcrumb for VCC API calls, Stellar Horizon RPC
+// requests and better-sqlite3 statements so each has a consistent shape,
+// predictable PII scrubbing, and an accurate duration field that the
+// auto-instrumentation does not always capture.
 //
 // Suppression rules (issue #1009):
 //   - 404 responses from external upstreams are transient "not found" results,
@@ -473,6 +473,11 @@ function sentryErrorHandler() {
 //   - 4xx responses in general are client-side validation failures that the
 //     caller already handles; they are recorded at "warning" rather than
 //     "error" level.
+//
+// DB rules (issue #632):
+//   - `db.query` crumbs record the normalised statement text and timing
+//     only; bound parameters are never accepted by the recorder.
+//   - A statement slower than SLOW_QUERY_MS (500ms) is raised to "warning".
 
 // URL prefixes that classify a request as a VCC API call or a Horizon call.
 // Used by addHttpBreadcrumb to set the breadcrumb category.
@@ -503,22 +508,21 @@ function sanitizeBreadcrumbUrl(url) {
     clean = q === -1 ? url : url.slice(0, q);
   }
   // Redact path segments that look like secrets (hex ≥ 32 chars, UUIDs).
-  return clean.replace(/\/[0-9a-f]{32,}/gi, '/[redacted]').replace(
-    /\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi,
-    '/[uuid]',
-  );
+  return clean
+    .replace(/\/[0-9a-f]{32,}/gi, '/[redacted]')
+    .replace(/\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '/[uuid]');
 }
 
 /**
  * Classify the breadcrumb category from the request URL.
  *
  * @param {string} url
- * @returns {'http.vcc' | 'http.horizon' | 'http.external'}
+ * @returns {'http.vcc' | 'stellar.horizon' | 'http.external'}
  */
 function classifyUrl(url) {
   if (typeof url === 'string' && url.startsWith(VCC_API_PREFIX)) return 'http.vcc';
   if (typeof url === 'string' && HORIZON_PREFIXES.some((p) => url.startsWith(p)))
-    return 'http.horizon';
+    return 'stellar.horizon';
   return 'http.external';
 }
 
@@ -539,6 +543,36 @@ function statusToLevel(status) {
 }
 
 /**
+ * Build the HTTP breadcrumb (pure — no Sentry dependency).
+ *
+ * Split out from addHttpBreadcrumb so the shape, level and sanitisation
+ * can be asserted in tests without initialising a client.
+ *
+ * @param {object} opts
+ * @param {string}  opts.method   HTTP verb (GET, POST, …)
+ * @param {string}  opts.url      Full request URL (query string will be stripped)
+ * @param {number}  [opts.status] HTTP response status code (omit on network failure)
+ * @param {number}  [opts.startMs] `Date.now()` value captured before the call; used to compute duration
+ * @param {Record<string, unknown>} [opts.extra] Additional fields (will be PII-scrubbed)
+ * @returns {{type: string, category: string, level: string, data: Record<string, unknown>}}
+ */
+function buildHttpCrumb({ method, url, status, startMs, extra = {} }) {
+  const durationMs = startMs !== undefined ? Date.now() - startMs : undefined;
+  return {
+    type: 'http',
+    category: classifyUrl(url),
+    level: statusToLevel(status),
+    data: redactDeep({
+      method: (method || 'GET').toUpperCase(),
+      url: sanitizeBreadcrumbUrl(url),
+      status_code: status,
+      duration_ms: durationMs,
+      ...extra,
+    }),
+  };
+}
+
+/**
  * Record a structured Sentry breadcrumb for an outbound HTTP call.
  *
  * Call this after the fetch/response resolves:
@@ -547,6 +581,17 @@ function statusToLevel(status) {
  *   const res = await fetch(url, opts);
  *   addHttpBreadcrumb({ method: 'POST', url, status: res.status, startMs: start });
  *
+ * Categories: `http.vcc` for the VCC API, `stellar.horizon` for Horizon and
+ * Soroban RPC, `http.external` for everything else. The query string and any
+ * secret-shaped path segment are stripped before the crumb is recorded, and
+ * the caller's `extra` fields pass through the same redaction used for
+ * events, so no parameter value can leave the process in a breadcrumb.
+ *
+ * Breadcrumbs are recorded on the active Sentry scope, which
+ * Sentry.Handlers.requestHandler() isolates per request — so they are
+ * attached to any error the global error handler captures for that same
+ * request, and dropped when it ends.
+ *
  * @param {object} opts
  * @param {string}  opts.method   HTTP verb (GET, POST, …)
  * @param {string}  opts.url      Full request URL (query string will be stripped)
@@ -554,22 +599,92 @@ function statusToLevel(status) {
  * @param {number}  [opts.startMs] `Date.now()` value captured before the call; used to compute duration
  * @param {Record<string, unknown>} [opts.extra] Additional fields (will be PII-scrubbed)
  */
-function addHttpBreadcrumb({ method, url, status, startMs, extra = {} }) {
+function addHttpBreadcrumb(opts) {
   if (!initialized) return;
-  const durationMs = startMs !== undefined ? Date.now() - startMs : undefined;
-  const level = statusToLevel(status);
-  Sentry.addBreadcrumb({
-    type: 'http',
-    category: classifyUrl(url),
-    level,
+  Sentry.addBreadcrumb(buildHttpCrumb(opts));
+}
+
+// ── DB breadcrumb helpers ────────────────────────────────────────────────────
+//
+// better-sqlite3 is synchronous, so callers measure the duration around the
+// statement itself. Query text is normalised rather than logged verbatim:
+// literals are replaced with `?` (a literal is a bound value in disguise —
+// an email, a wallet key, a claim code), comments are dropped and the text
+// is truncated. Bound parameters are never passed to this module at all.
+
+/** A query slower than this is recorded at `warning` instead of `info`. */
+const SLOW_QUERY_MS = 500;
+
+/** Longest normalised query text kept in a breadcrumb. */
+const MAX_QUERY_TEXT = 200;
+
+/**
+ * Normalise SQL for breadcrumb recording.
+ *
+ * Line comments, block comments, string literals, hex literals and numeric
+ * literals are removed before the text is collapsed and truncated, so no
+ * value from the database can appear in a breadcrumb.
+ *
+ * @param {unknown} sql
+ * @returns {string}
+ */
+function sanitizeBreadcrumbSql(sql) {
+  if (typeof sql !== 'string') return '[invalid-sql]';
+  return sql
+    .replace(/--[^\n]*/g, ' ')
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/'(?:[^']|'')*'/g, '?')
+    .replace(/\b0x[0-9a-f]+\b/gi, '?')
+    .replace(/\b\d+(?:\.\d+)?\b/g, '?')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, MAX_QUERY_TEXT);
+}
+
+/**
+ * Build the `db.query` breadcrumb (pure — no Sentry dependency).
+ *
+ * @param {object} opts
+ * @param {string}  opts.sql         The statement text (bound params are not accepted here)
+ * @param {number}  opts.durationMs  How long the statement took
+ * @param {number}  [opts.rowCount]  Rows returned / changed, when known
+ * @param {boolean} [opts.failed]    True when the statement threw
+ * @returns {{type: string, category: string, level: string, data: Record<string, unknown>}}
+ */
+function buildDbQueryCrumb({ sql, durationMs, rowCount, failed = false }) {
+  const slow = Number.isFinite(durationMs) && durationMs > SLOW_QUERY_MS;
+  return {
+    type: 'query',
+    category: 'db.query',
+    // `info` for a normal statement, `warning` for one that crossed the
+    // slow-query threshold or threw. Failures are warnings rather than
+    // errors because the throwing statement is still reported on its own
+    // as a captured exception — the crumb is context, not the headline.
+    level: failed || slow ? 'warning' : 'info',
     data: redactDeep({
-      method: (method || 'GET').toUpperCase(),
-      url: sanitizeBreadcrumbUrl(url),
-      status_code: status,
-      duration_ms: durationMs,
-      ...extra,
+      query: sanitizeBreadcrumbSql(sql),
+      duration_ms: Number.isFinite(durationMs) ? Math.round(durationMs) : null,
+      row_count: typeof rowCount === 'number' ? rowCount : null,
+      ok: !failed,
+      slow,
     }),
-  });
+  };
+}
+
+/**
+ * Record a `db.query` breadcrumb for one statement.
+ *
+ * No-op until Sentry is initialised, like every other recorder here.
+ *
+ * @param {object} opts
+ * @param {string}  opts.sql
+ * @param {number}  opts.durationMs
+ * @param {number}  [opts.rowCount]
+ * @param {boolean} [opts.failed]
+ */
+function addDbQueryBreadcrumb(opts) {
+  if (!initialized) return;
+  Sentry.addBreadcrumb(buildDbQueryCrumb(opts));
 }
 
 module.exports = {
@@ -585,6 +700,7 @@ module.exports = {
   sentryRequestHandler,
   sentryErrorHandler,
   addHttpBreadcrumb,
+  addDbQueryBreadcrumb,
   // Internal — exported so the scrubbing rules and option construction
   // can be unit-tested without a live transport. Not part of the module's
   // public surface.
@@ -596,4 +712,9 @@ module.exports = {
   _sanitizeBreadcrumbUrl: sanitizeBreadcrumbUrl,
   _classifyUrl: classifyUrl,
   _statusToLevel: statusToLevel,
+  _buildHttpCrumb: buildHttpCrumb,
+  _buildDbQueryCrumb: buildDbQueryCrumb,
+  _sanitizeBreadcrumbSql: sanitizeBreadcrumbSql,
+  _SLOW_QUERY_MS: SLOW_QUERY_MS,
+  _MAX_QUERY_TEXT: MAX_QUERY_TEXT,
 };

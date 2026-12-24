@@ -15,6 +15,7 @@
 // In development/test, emits a compact human-readable string.
 
 const winston = require('winston');
+const DailyRotateFile = require('winston-daily-rotate-file');
 const { Writable } = require('node:stream');
 
 const IS_PROD = process.env.NODE_ENV === 'production';
@@ -93,18 +94,60 @@ function deepFreeze(value) {
   return value;
 }
 
+const SENSITIVE_KEY_RE =
+  /(^|[_-])(api[_-]?key|password|passwd|secret|token|card[_-]?number|pan|cvv|security[_-]?code|cvc|card[_-]?token)([_-]|$)/i;
+
+function redactDeep(value, depth = 0, seen = new WeakSet()) {
+  if (depth > 32) return '[truncated]';
+  if (Array.isArray(value)) {
+    if (seen.has(value)) return '[Circular]';
+    seen.add(value);
+    return value.map((item) => redactDeep(item, depth + 1, seen));
+  }
+  if (value && typeof value === 'object') {
+    if (seen.has(value)) return '[Circular]';
+    seen.add(value);
+    const out = {};
+    for (const [key, val] of Object.entries(value)) {
+      out[key] = SENSITIVE_KEY_RE.test(key)
+        ? '[REDACTED]'
+        : redactDeep(val, depth + 1, seen);
+    }
+    return out;
+  }
+  return value;
+}
+
+const redactionFormat = winston.format((info) => {
+  const redacted = redactDeep(info);
+  for (const [key, val] of Object.entries(redacted)) info[key] = val;
+  return info;
+})();
+
 // Winston format that mirrors the pre-Winston JSON shape exactly:
 // structural fields (ts, level, msg) spread LAST so a caller-supplied
 // `fields` can't overwrite them (F1-logger), serialised through
 // safeStringify so BigInt/circular payloads never throw (F2-logger).
 const structuralJsonFormat = winston.format((info) => {
   const { level, message, fields, ...rest } = info;
+  const normalizedFields = fields && typeof fields === 'object' ? redactDeep(fields) : {};
+  const correlationId =
+    normalizedFields.correlation_id ||
+    normalizedFields.request_id ||
+    rest.correlation_id ||
+    rest.request_id ||
+    null;
   info[Symbol.for('message')] = safeStringify({
-    ...(fields && typeof fields === 'object' ? fields : {}),
+    ...normalizedFields,
     ...rest,
     ts: now(),
     level,
     msg: message,
+    '@timestamp': now(),
+    'log.level': level,
+    message,
+    'ecs.version': '8.11.0',
+    ...(correlationId ? { 'correlation.id': correlationId } : {}),
   });
   return info;
 })();
@@ -128,10 +171,18 @@ function makeProdLogger() {
       service: 'stellar_card-backend',
       environment: process.env.NODE_ENV || 'development',
     },
-    format: structuralJsonFormat,
+    format: winston.format.combine(redactionFormat, structuralJsonFormat),
     transports: [
       new winston.transports.Stream({
         stream: safeWritable(process.stdout),
+        level: 'info',
+      }),
+      new DailyRotateFile({
+        dirname: process.env.LOG_DIR || 'logs',
+        filename: 'stellar-card-%DATE%.log',
+        datePattern: 'YYYY-MM-DD',
+        maxSize: '20m',
+        maxFiles: '14d',
         level: 'info',
       }),
     ],
@@ -147,7 +198,7 @@ function makeProdErrorLogger() {
       service: 'stellar_card-backend',
       environment: process.env.NODE_ENV || 'development',
     },
-    format: structuralJsonFormat,
+    format: winston.format.combine(redactionFormat, structuralJsonFormat),
     transports: [
       new winston.transports.Stream({
         stream: safeWritable(process.stderr),
@@ -167,6 +218,7 @@ const prodErrorLogger = IS_PROD ? makeProdErrorLogger() : null;
  * @param {Record<string, unknown>} [fields]
  */
 function log(level, msg, fields = {}) {
+  fields = redactDeep(fields);
   if (IS_TEST) return; // tests control their own output
 
   // Mirror error-level logs into Sentry. The gate is Sentry's own
@@ -209,6 +261,7 @@ function log(level, msg, fields = {}) {
  * @param {Record<string, unknown>} [fields]
  */
 function event(name, fields = {}) {
+  fields = redactDeep(fields);
   if (!IS_TEST) {
     // F1-logger: same fixed-fields-win discipline as log(). The
     // structural columns (ts, type, event) spread LAST so a caller
@@ -248,4 +301,4 @@ function event(name, fields = {}) {
   }
 }
 
-module.exports = { log, event };
+module.exports = { log, event, redactDeep, _redactDeep: redactDeep };

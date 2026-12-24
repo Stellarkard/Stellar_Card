@@ -49,7 +49,6 @@ const SCRYPT_KEYLEN = 32;
 // (32 MiB) is too small for N=32768, r=8 (~32 MiB + overhead), so raise
 // it explicitly.
 const SCRYPT_MAXMEM = 64 * 1024 * 1024;
-=======
 
 // Adversarial audit F1-secret-box (2026-04-15): strict regex for the
 // "already sealed" idempotency check in seal(). The previous impl
@@ -558,6 +557,153 @@ function parseSealed(stored) {
   return { key, ivHex, tagHex, ctHex };
 }
 
+// ── KMS envelope encryption (#611) ───────────────────────────────────────────
+//
+// Stored format:
+//   kms:<key-version>:<provider>:<wrapped-dek>:<iv-base64url>:<tag-base64url>:<ciphertext-base64url>
+//
+// The DEK is random per plaintext and cached after KMS unwrap for 10 minutes.
+// This keeps the encryption/decryption hot path independent of KMS while
+// retaining the ability to rotate the master key by changing provider version.
+const DEK_CACHE = new Map();
+const DEK_CACHE_TTL_MS = 10 * 60 * 1000;
+const KMS_BLOB_RE = /^kms:[^:]+:[^:]+:[A-Za-z0-9_-]+:[A-Za-z0-9_-]+:[A-Za-z0-9_-]+:[A-Za-z0-9_-]*$/;
+
+function createEnvelopeProvider(options) {
+  const { createKmsProvider } = require('./kms-provider');
+  if (options && options.providerObject) return options.providerObject;
+  return createKmsProvider(options || {});
+}
+
+function resolveCacheKey(providerName, version, wrappedKey) {
+  return `${providerName}:${version}:${wrappedKey}`;
+}
+
+function getCachedDek(providerName, version, wrappedKey) {
+  const key = resolveCacheKey(providerName, version, wrappedKey);
+  const entry = DEK_CACHE.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    DEK_CACHE.delete(key);
+    return null;
+  }
+  return entry.key;
+}
+
+function cacheDek(providerName, version, wrappedKey, key) {
+  const copy = Buffer.from(key);
+  DEK_CACHE.set(resolveCacheKey(providerName, version, wrappedKey), {
+    key: copy,
+    expiresAt: Date.now() + DEK_CACHE_TTL_MS,
+  });
+  return copy;
+}
+
+function clearDekCache() {
+  for (const entry of DEK_CACHE.values()) zeroize(entry.key);
+  DEK_CACHE.clear();
+}
+
+/**
+ * Encrypt with a generated DEK wrapped by the configured KMS provider.
+ * @param {string} plaintext
+ * @param {{providerObject?: object, provider?: string, keyId?: string, keyVersion?: string}} [options]
+ */
+async function sealEnvelope(plaintext, options = {}) {
+  if (typeof plaintext !== 'string') throw new Error('sealEnvelope: plaintext must be a string');
+  if (KMS_BLOB_RE.test(plaintext)) return plaintext;
+  const provider = createEnvelopeProvider(options);
+  let generated;
+  if (typeof provider.generateDataKey === 'function') {
+    generated = await provider.generateDataKey();
+  } else if (typeof provider.encrypt === 'function') {
+    const dek = crypto.randomBytes(32);
+    const wrapped = await provider.encrypt(dek);
+    generated = {
+      plaintextKey: dek,
+      wrappedKey: wrapped.ciphertext,
+      keyId: wrapped.keyId,
+      version: wrapped.version,
+    };
+  } else {
+    throw new Error('secret-box: KMS provider must implement generateDataKey or encrypt');
+  }
+
+  const dek = generated.plaintextKey || generated.Plaintext;
+  if (!Buffer.isBuffer(dek) || dek.length !== 32) {
+    throw new Error('sealEnvelope: KMS provider returned an invalid 32-byte DEK');
+  }
+  const wrappedKey =
+    generated.wrappedKey ||
+    generated.CiphertextBlob ||
+    generated.ciphertext ||
+    (await provider.encrypt(dek)).ciphertext;
+  if (!wrappedKey) throw new Error('sealEnvelope: KMS provider did not return a wrapped DEK');
+
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', dek, iv, { authTagLength: 16 });
+  const ciphertext = Buffer.concat([cipher.update(Buffer.from(plaintext, 'utf8')), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  const providerName =
+    options.providerObject && options.providerObject.name
+      ? String(options.providerObject.name)
+      : String(options.provider || process.env.KMS_PROVIDER || 'local');
+  const version = String(generated.version || provider.version || '1');
+  cacheDek(providerName, version, String(wrappedKey), dek);
+  try {
+    return `kms:${version}:${providerName}:${String(wrappedKey)}:${iv.toString(
+      'base64url',
+    )}:${tag.toString('base64url')}:${ciphertext.toString('base64url')}`;
+  } finally {
+    zeroize(dek);
+    zeroize(ciphertext);
+  }
+}
+
+/**
+ * Open a KMS envelope. Legacy and plaintext values pass through unchanged.
+ * @param {string} stored
+ * @param {{providerObject?: object, provider?: string, keyId?: string, keyVersion?: string}} [options]
+ */
+async function openEnvelope(stored, options = {}) {
+  if (typeof stored !== 'string') throw new Error('openEnvelope: stored must be a string');
+  if (!stored.startsWith('kms:')) return stored;
+  if (!KMS_BLOB_RE.test(stored)) {
+    throw new Error('openEnvelope: malformed KMS envelope');
+  }
+  const parts = stored.split(':');
+  if (parts.length !== 7) throw new Error('openEnvelope: malformed KMS envelope');
+  const [, version, providerName, wrappedKey, ivText, tagText, ciphertextText] = parts;
+  let dek = getCachedDek(providerName, version, wrappedKey);
+  if (!dek) {
+    const provider = createEnvelopeProvider(options);
+    if (typeof provider.decrypt !== 'function' && typeof provider.unwrapKey !== 'function') {
+      throw new Error('openEnvelope: KMS provider does not implement decrypt');
+    }
+    dek = typeof provider.decrypt === 'function'
+      ? await provider.decrypt(wrappedKey)
+      : await provider.unwrapKey(wrappedKey);
+    if (!Buffer.isBuffer(dek) || dek.length !== 32) {
+      throw new Error('openEnvelope: KMS provider returned an invalid 32-byte DEK');
+    }
+    dek = cacheDek(providerName, version, wrappedKey, dek);
+  }
+  const iv = Buffer.from(ivText, 'base64url');
+  const tag = Buffer.from(tagText, 'base64url');
+  const ciphertext = Buffer.from(ciphertextText, 'base64url');
+  if (iv.length !== 12 || tag.length !== 16) {
+    throw new Error('openEnvelope: invalid envelope IV or authentication tag length');
+  }
+  const decipher = crypto.createDecipheriv('aes-256-gcm', dek, iv, { authTagLength: 16 });
+  decipher.setAuthTag(tag);
+  const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+  try {
+    return plaintext.toString('utf8');
+  } finally {
+    zeroize(plaintext);
+  }
+}
+
 /** True if a box key is configured (so callers can refuse to seal plaintext in prod). */
 function hasKey() {
   const key = getKey();
@@ -575,4 +721,9 @@ module.exports = {
   // #960: versioned (salt-derived) format + key rotation.
   sealV1,
   rotateKey,
+  // #611: KMS envelope encryption.
+  sealEnvelope,
+  openEnvelope,
+  clearDekCache,
+  DEK_CACHE_TTL_MS,
 };
