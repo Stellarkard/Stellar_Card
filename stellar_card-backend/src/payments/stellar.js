@@ -21,9 +21,7 @@ const { createBatchProcessor, DEFAULT_BATCH_SIZE } = require('./batch-processor'
 
 const NETWORK = process.env.STELLAR_NETWORK || 'mainnet';
 const DEFAULT_SOROBAN_RPC_URL =
-  NETWORK === 'mainnet'
-    ? 'https://mainnet.sorobanrpc.com'
-    : 'https://soroban-testnet.stellar.org';
+  NETWORK === 'mainnet' ? 'https://mainnet.sorobanrpc.com' : 'https://soroban-testnet.stellar.org';
 const RECEIVER_CONTRACT_ID = process.env.RECEIVER_CONTRACT_ID;
 
 // Multi-endpoint failover pool. SOROBAN_RPC_URLS (comma-separated) wins
@@ -772,11 +770,15 @@ function processPaymentEventBatch(events, applyItem, options = {}) {
   return processor.processBatch(events, applyItem);
 }
 
+const { estimateDynamicFee, estimateSorobanFee } = require('./fee-estimator');
+
 module.exports = {
   startWatcher,
   handlePaymentEvent,
   handleContractUpgradeEvent,
   processPaymentEventBatch,
+  estimateDynamicFee,
+  estimateSorobanFee,
   _BATCH_SIZE: DEFAULT_BATCH_SIZE,
   _resetDispatchRetries,
   _getDispatchRetryMapSize,

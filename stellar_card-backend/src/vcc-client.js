@@ -104,10 +104,23 @@ async function fetchVcc(url, opts, label = 'vcc') {
       vccCircuitGuard(); // re-check after the sleep in case another call tripped the breaker
     }
 
+    const requestStartedAt = Date.now();
     try {
       const res = await fetch(url, {
         ...opts,
         signal: AbortSignal.timeout(VCC_REQUEST_TIMEOUT_MS),
+      });
+
+      // Issue #632: one `http.vcc` crumb per attempt, carrying the status
+      // code and duration. The recorder strips the query string and runs
+      // every `extra` field through the event redaction rules, so no
+      // request parameter can leave the process in a breadcrumb.
+      addHttpBreadcrumb({
+        method: opts.method || 'GET',
+        url,
+        status: res.status,
+        startMs: requestStartedAt,
+        extra: { label, attempt },
       });
 
       if (res.ok) {
@@ -136,6 +149,14 @@ async function fetchVcc(url, opts, label = 'vcc') {
       });
     } catch (err) {
       // Network-level error (timeout / ECONNREFUSED / AbortError).
+      // No status code: the recorder maps the missing status to `error`
+      // level so a dead upstream still shows up in the breadcrumb trail.
+      addHttpBreadcrumb({
+        method: opts.method || 'GET',
+        url,
+        startMs: requestStartedAt,
+        extra: { label, attempt },
+      });
       recordVccFailure();
       lastErr = err;
       lastRes = null;
@@ -613,8 +634,10 @@ async function getCardBalances(cardIds) {
   const token = await getVccToken();
 
   let res;
+  const balancesStartedAt = Date.now();
+  const balancesUrl = `${VCC_API_BASE}/api/cards/balances`;
   try {
-    res = await fetch(`${VCC_API_BASE}/api/cards/balances`, {
+    res = await fetch(balancesUrl, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -624,11 +647,30 @@ async function getCardBalances(cardIds) {
       signal: AbortSignal.timeout(15000),
     });
   } catch (err) {
+    // Issue #632: no status — the recorder maps that to `error` level so a
+    // dead upstream shows up in the breadcrumb trail.
+    addHttpBreadcrumb({
+      method: 'POST',
+      url: balancesUrl,
+      startMs: balancesStartedAt,
+      extra: { label: 'vcc.balances' },
+    });
     // Network-level failure (timeout, DNS, ECONNREFUSED). Count it against
     // the breaker so a black-holed vcc doesn't soak up the sync budget.
     recordVccFailure();
     throw err;
   }
+
+  // Issue #632: the query string is empty and the card ids travel in the
+  // body (never forwarded to the recorder), so the crumb carries no PAN or
+  // card identifier beyond the endpoint itself.
+  addHttpBreadcrumb({
+    method: 'POST',
+    url: balancesUrl,
+    status: res.status,
+    startMs: balancesStartedAt,
+    extra: { label: 'vcc.balances' },
+  });
 
   if (!res.ok) {
     const text = await res.text().catch(() => '');
@@ -677,18 +719,37 @@ async function _cardLifecycleAction(cardId, action) {
   const token = await getVccToken();
 
   let res;
+  const lifecycleStartedAt = Date.now();
+  const lifecycleUrl = `${VCC_API_BASE}/api/cards/${encodeURIComponent(cardId)}/${action}`;
   try {
-    res = await fetch(`${VCC_API_BASE}/api/cards/${encodeURIComponent(cardId)}/${action}`, {
+    res = await fetch(lifecycleUrl, {
       method: 'POST',
       headers: { 'X-VCC-Token': token },
       signal: AbortSignal.timeout(15000),
     });
   } catch (err) {
+    // Issue #632: no status — the recorder maps that to `error` level.
+    addHttpBreadcrumb({
+      method: 'POST',
+      url: lifecycleUrl,
+      startMs: lifecycleStartedAt,
+      extra: { label: `vcc.card_${action}` },
+    });
     // Network-level failure (timeout, DNS, ECONNREFUSED). Count it against
     // the breaker so a black-holed vcc doesn't soak up the request budget.
     recordVccFailure();
     throw err;
   }
+
+  // Issue #632: card ids are already logged as bizEvent fields (not
+  // secrets), and the recorder strips any query string regardless.
+  addHttpBreadcrumb({
+    method: 'POST',
+    url: lifecycleUrl,
+    status: res.status,
+    startMs: lifecycleStartedAt,
+    extra: { label: `vcc.card_${action}` },
+  });
 
   if (!res.ok) {
     const text = await res.text().catch(() => '');

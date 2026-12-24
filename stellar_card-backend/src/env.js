@@ -268,6 +268,10 @@ const EnvSchema = z
     SMTP_USER: z.string().optional(),
     SMTP_PASS: z.string().optional(),
     SMTP_FROM: z.string().email('SMTP_FROM must be a valid email address').optional(),
+    // Optional transactional email provider selector & API keys (#606).
+    EMAIL_PROVIDER: z.enum(['smtp', 'sendgrid', 'postmark']).optional(),
+    SENDGRID_API_KEY: z.string().optional(),
+    POSTMARK_SERVER_TOKEN: z.string().optional(),
 
     // Recovery-job knobs — exposed for ops tuning without a code change. Audit
     // finding A-21. Values are milliseconds; keep them in sync with the defaults

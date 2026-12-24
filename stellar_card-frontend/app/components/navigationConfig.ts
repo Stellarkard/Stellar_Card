@@ -8,6 +8,8 @@
 // a single typed source of truth so the shared behavior stays consistent
 // and can be tuned in one place.
 
+import { SITE_URL } from '../lib/seo';
+
 /** Shared viewport breakpoints (px) used across the navigation system. */
 export const NAV_BREAKPOINTS = {
   /** Marketing nav collapses to a hamburger menu below this width. */
@@ -69,6 +71,50 @@ export const BREADCRUMB_LABELS: Record<string, string> = {
   unmatched: 'Unmatched',
   health: 'Health',
 };
+
+/** A single Schema.org `ListItem` inside a `BreadcrumbList`. */
+export interface BreadcrumbListItemJsonLd {
+  '@type': 'ListItem';
+  /** 1-based position in the trail. */
+  position: number;
+  name: string;
+  item: string;
+}
+
+/** Schema.org `BreadcrumbList` structured data for a breadcrumb trail. */
+export interface BreadcrumbListJsonLd {
+  '@context': 'https://schema.org';
+  '@type': 'BreadcrumbList';
+  itemListElement: BreadcrumbListItemJsonLd[];
+}
+
+/**
+ * Build Schema.org `BreadcrumbList` JSON-LD from a trail — the same
+ * trail the Breadcrumbs component renders, so the structured data and
+ * the visible navigation can never drift apart.
+ *
+ * Hrefs are resolved against `origin` (the public site URL by default)
+ * because crawlers expect absolute `item` URLs. Returns `null` for an
+ * empty trail, matching the component's "render nothing" behavior.
+ */
+export function buildBreadcrumbListJsonLd(
+  trail: BreadcrumbTrailItem[],
+  origin: string = SITE_URL,
+): BreadcrumbListJsonLd | null {
+  if (trail.length === 0) return null;
+
+  const base = origin.replace(/\/+$/, '');
+  return {
+    '@context': 'https://schema.org',
+    '@type': 'BreadcrumbList',
+    itemListElement: trail.map((item, index) => ({
+      '@type': 'ListItem',
+      position: index + 1,
+      name: item.label,
+      item: `${base}${item.href}`,
+    })),
+  };
+}
 
 /**
  * Derive a breadcrumb trail from a pathname, applying label/href overrides.

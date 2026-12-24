@@ -1,33 +1,151 @@
 // ⌘K command palette. Global navigation + quick actions, with fuzzy
-// matching across a small fixed menu + every loaded agent and order.
-// Closes on Enter, Escape, or a click outside.
+// matching across a small fixed menu, every loaded agent and order, and
+// the merchant directory. Closes on Enter, Escape, or a click outside.
+//
+// Accessibility: the panel is a modal dialog with a combobox input
+// (aria-activedescendant drives the active option, focus never leaves the
+// input), a real focus trap for Tab/Shift+Tab, and a blurred backdrop so
+// the page behind reads as inert.
 
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { useDashboard } from '../_lib/DashboardProvider';
 import { usePermissions } from '../_lib/usePermissions';
 import { applyTheme, loadTheme, saveTheme, type Theme } from '../_ui/theme';
-import { logout } from '../_lib/api';
+import { fetchMerchants, logout } from '../_lib/api';
 import type { Permission } from '../_lib/permissions';
+import type { EnabledMerchant } from '../_lib/types';
 
-interface Command {
+export interface Command {
   id: string;
   title: string;
   hint?: string;
-  section: 'Go to' | 'Agents' | 'Orders' | 'Actions';
+  section: 'Go to' | 'Agents' | 'Orders' | 'Merchants' | 'Actions';
   run: () => void;
   permission?: Permission;
 }
 
-export function CommandPalette() {
+/** Elements the focus trap cycles between while the dialog is open. */
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]):not([tabindex="-1"]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+/**
+ * Fuzzy subsequence match: every character of `query` must appear in
+ * `text` in order. Returns a score (higher is better) or `null` when the
+ * query does not match. Consecutive characters and word starts score
+ * higher, and shorter haystacks win ties, so "ovw" finds "Overview" and
+ * ranks exact-ish prefixes above loose mid-string hits.
+ *
+ * Pure — exported for unit tests.
+ */
+export function fuzzyScore(query: string, text: string): number | null {
+  const q = query.trim().toLowerCase();
+  if (!q) return 0;
+  const t = text.toLowerCase();
+  let qi = 0;
+  let score = 0;
+  let lastMatch = -1;
+  for (let ti = 0; ti < t.length && qi < q.length; ti++) {
+    if (t[ti] === q[qi]) {
+      let bonus = 1;
+      if (ti === lastMatch + 1) bonus += 2; // consecutive run
+      if (ti === 0 || /[\s/._-]/.test(t[ti - 1])) bonus += 3; // word start
+      score += bonus;
+      lastMatch = ti;
+      qi++;
+    }
+  }
+  if (qi < q.length) return null;
+  return score - t.length * 0.01; // prefer tighter matches on ties
+}
+
+/**
+ * Score one command against a query across its searchable fields. The
+ * title outranks the hint, which outranks the section label, so a title
+ * hit always beats a hit that only matches a category name.
+ *
+ * Pure — exported for unit tests.
+ */
+export function scoreCommand(
+  query: string,
+  cmd: Pick<Command, 'title' | 'hint' | 'section'>,
+): number | null {
+  if (!query.trim()) return 0;
+  const fields: Array<[string, number]> = [
+    [cmd.title, 1],
+    [cmd.hint ?? '', 0.8],
+    [cmd.section, 0.5],
+  ];
+  let best: number | null = null;
+  for (const [text, weight] of fields) {
+    const score = fuzzyScore(query, text);
+    if (score === null) continue;
+    const weighted = score * weight;
+    if (best === null || weighted > best) best = weighted;
+  }
+  return best;
+}
+
+/**
+ * Filter `commands` to the fuzzy matches for `query`, best match first.
+ * Sections keep their original relative order (so the grouped list stays
+ * contiguous — the cursor indexes the flattened groups), and ties keep
+ * the original command order. An empty query returns everything as-is.
+ *
+ * Pure — exported for unit tests.
+ */
+export function rankCommands<T extends Pick<Command, 'title' | 'hint' | 'section'>>(
+  commands: readonly T[],
+  query: string,
+): T[] {
+  const q = query.trim();
+  if (!q) return [...commands];
+
+  const sectionOrder = new Map<string, number>();
+  for (const cmd of commands) {
+    if (!sectionOrder.has(cmd.section)) sectionOrder.set(cmd.section, sectionOrder.size);
+  }
+
+  const scored: Array<{ cmd: T; score: number; sectionRank: number; index: number }> = [];
+  commands.forEach((cmd, index) => {
+    const score = scoreCommand(q, cmd);
+    if (score === null) return;
+    scored.push({ cmd, score, sectionRank: sectionOrder.get(cmd.section) ?? 0, index });
+  });
+  scored.sort((a, b) => a.sectionRank - b.sectionRank || b.score - a.score || a.index - b.index);
+  return scored.map((entry) => entry.cmd);
+}
+
+/**
+ * Arrow-key cursor movement, clamped to `[0, count - 1]`. Returns `null`
+ * for keys that do not move the cursor so the caller can fall through to
+ * its other key handling.
+ *
+ * Pure — exported for unit tests.
+ */
+export function moveCursor(key: string, cursor: number, count: number): number | null {
+  if (key === 'ArrowDown') return count <= 0 ? 0 : Math.min(cursor + 1, count - 1);
+  if (key === 'ArrowUp') return count <= 0 ? 0 : Math.max(cursor - 1, 0);
+  return null;
+}
+
+export interface CommandPaletteProps {
+  /** Start open without a key press — used by the Storybook story. */
+  defaultOpen?: boolean;
+}
+
+export function CommandPalette({ defaultOpen = false }: CommandPaletteProps) {
   const router = useRouter();
   const { agents, orders } = useDashboard();
   const perms = usePermissions();
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(defaultOpen);
   const [query, setQuery] = useState('');
   const [cursor, setCursor] = useState(0);
+  const [merchants, setMerchants] = useState<EnabledMerchant[] | null>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const merchantFetchAttempted = useRef(false);
 
   const close = useCallback(() => {
     setOpen(false);
@@ -35,8 +153,10 @@ export function CommandPalette() {
     setCursor(0);
   }, []);
 
-  // ⌘K / Ctrl+K toggles the palette. `?` opens the keyboard-shortcut
-  // overlay once we build one; for now it just opens the palette.
+  // ⌘K / Ctrl+K toggles the palette, Escape closes it from anywhere in
+  // the dialog (the input also handles Escape, but focus may be on an
+  // option or the trap may have moved it). `?` opens the keyboard-
+  // shortcut overlay once we build one; for now it just opens the palette.
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
       const target = e.target as HTMLElement | null;
@@ -46,8 +166,14 @@ export function CommandPalette() {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setOpen((v) => !v);
+        return;
       }
-      if (!inEditable) {
+      if (open && e.key === 'Escape') {
+        e.preventDefault();
+        close();
+        return;
+      }
+      if (!inEditable && !open) {
         // `g` prefix shortcuts: g + a = agents, g + o = orders, etc.
         if (e.key === 'g') {
           e.preventDefault();
@@ -74,7 +200,26 @@ export function CommandPalette() {
     }
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [router]);
+  }, [router, open, close]);
+
+  // The merchant directory is fetched once, on first open, and cached for
+  // the session. A failed fetch leaves the palette without the Merchants
+  // section rather than retrying on every open.
+  useEffect(() => {
+    if (!open || merchantFetchAttempted.current) return;
+    merchantFetchAttempted.current = true;
+    let alive = true;
+    fetchMerchants()
+      .then((d) => {
+        if (alive) setMerchants(d.merchants);
+      })
+      .catch(() => {
+        // Directory unavailable — the rest of the palette still works.
+      });
+    return () => {
+      alive = false;
+    };
+  }, [open]);
 
   const baseCommands = useMemo<Command[]>(
     () => [
@@ -207,16 +352,37 @@ export function CommandPalette() {
     return [...agentCmds, ...orderCmds];
   }, [agents, orders, router]);
 
+  const merchantCommands = useMemo<Command[]>(() => {
+    if (!merchants) return [];
+    return merchants.slice(0, 20).map((m) => ({
+      id: `merchant-${m.id}`,
+      title: m.name,
+      hint: `${m.country} · ${m.currency}`,
+      section: 'Merchants' as const,
+      run: () => router.push('/dashboard/merchants'),
+    }));
+  }, [merchants, router]);
+
   const results = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    const all = [...baseCommands, ...dynamicCommands].filter(
+    const all = [...baseCommands, ...dynamicCommands, ...merchantCommands].filter(
       (c) => !c.permission || perms.can(c.permission),
     );
-    if (!q) return all;
-    return all.filter(
-      (c) => c.title.toLowerCase().includes(q) || (c.hint || '').toLowerCase().includes(q),
-    );
-  }, [query, baseCommands, dynamicCommands, perms]);
+    return rankCommands(all, query);
+  }, [query, baseCommands, dynamicCommands, merchantCommands, perms]);
+
+  // Group results by section for the dropdown. rankCommands keeps section
+  // order intact, so flattening the groups reproduces `results` exactly —
+  // the cursor, Enter, and aria-activedescendant all index this list.
+  const grouped = useMemo(() => {
+    const map = new Map<string, Command[]>();
+    for (const r of results) {
+      const arr = map.get(r.section) || [];
+      arr.push(r);
+      map.set(r.section, arr);
+    }
+    return map;
+  }, [results]);
+  const flatResults = useMemo(() => Array.from(grouped.values()).flat(), [grouped]);
 
   useEffect(() => {
     setCursor(0);
@@ -225,14 +391,16 @@ export function CommandPalette() {
   function handleKey(e: React.KeyboardEvent<HTMLInputElement>) {
     if (e.key === 'Escape') {
       close();
-    } else if (e.key === 'ArrowDown') {
+      return;
+    }
+    const next = moveCursor(e.key, cursor, flatResults.length);
+    if (next !== null) {
       e.preventDefault();
-      setCursor((c) => Math.min(c + 1, results.length - 1));
-    } else if (e.key === 'ArrowUp') {
-      e.preventDefault();
-      setCursor((c) => Math.max(c - 1, 0));
-    } else if (e.key === 'Enter') {
-      const cmd = results[cursor];
+      setCursor(next);
+      return;
+    }
+    if (e.key === 'Enter') {
+      const cmd = flatResults[cursor];
       if (cmd) {
         cmd.run();
         close();
@@ -240,24 +408,49 @@ export function CommandPalette() {
     }
   }
 
-  if (!open) return null;
-
-  // Group results by section for the dropdown.
-  const grouped = new Map<string, Command[]>();
-  for (const r of results) {
-    const arr = grouped.get(r.section) || [];
-    arr.push(r);
-    grouped.set(r.section, arr);
+  // Focus trap: Tab and Shift+Tab wrap inside the dialog instead of
+  // escaping to the page behind. Options carry tabindex="-1" (the
+  // combobox keeps focus on the input and drives selection through
+  // aria-activedescendant), so focus resting on an option — e.g. after a
+  // click — is not in the tab order and gets redirected to the input
+  // rather than allowed to fall out of the dialog.
+  function handleDialogKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
+    if (e.key !== 'Tab') return;
+    const root = dialogRef.current;
+    if (!root) return;
+    const focusables = Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
+    if (focusables.length === 0) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const active = document.activeElement as HTMLElement | null;
+    const inside = active !== null && root.contains(active);
+    const inTabOrder = active !== null && focusables.includes(active);
+    if (e.shiftKey) {
+      if (!inside || !inTabOrder || active === first) {
+        e.preventDefault();
+        last.focus();
+      }
+    } else if (!inside || !inTabOrder || active === last) {
+      e.preventDefault();
+      first.focus();
+    }
   }
+
+  if (!open) return null;
 
   let runningIndex = 0;
 
   return (
     <div
+      role="presentation"
       style={{
         position: 'fixed',
         inset: 0,
         background: 'rgba(0, 0, 0, 0.55)',
+        // Backdrop blur so the page behind reads as inert — the visual
+        // half of the modal contract (aria-modal is the AT half).
+        backdropFilter: 'blur(8px)',
+        WebkitBackdropFilter: 'blur(8px)',
         display: 'flex',
         alignItems: 'flex-start',
         justifyContent: 'center',
@@ -267,6 +460,11 @@ export function CommandPalette() {
       onClick={close}
     >
       <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label="Command palette"
+        onKeyDown={handleDialogKeyDown}
         onClick={(e) => e.stopPropagation()}
         style={{
           width: 'min(560px, 92vw)',
@@ -281,6 +479,14 @@ export function CommandPalette() {
       >
         <input
           autoFocus
+          role="combobox"
+          aria-expanded="true"
+          aria-controls="command-palette-listbox"
+          aria-autocomplete="list"
+          aria-label="Type a command or search"
+          aria-activedescendant={
+            flatResults[cursor] ? `command-option-${flatResults[cursor].id}` : undefined
+          }
           placeholder="Type a command or search…"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
@@ -297,12 +503,15 @@ export function CommandPalette() {
           }}
         />
         <div
+          id="command-palette-listbox"
+          role="listbox"
+          aria-label="Commands"
           style={{
             maxHeight: '55vh',
             overflowY: 'auto',
           }}
         >
-          {results.length === 0 ? (
+          {flatResults.length === 0 ? (
             <div
               style={{
                 padding: '1.75rem',
@@ -315,7 +524,7 @@ export function CommandPalette() {
             </div>
           ) : (
             Array.from(grouped.entries()).map(([section, cmds]) => (
-              <div key={section}>
+              <div key={section} role="group" aria-label={section}>
                 <div
                   style={{
                     fontSize: '0.62rem',
@@ -333,6 +542,11 @@ export function CommandPalette() {
                   return (
                     <button
                       key={c.id}
+                      type="button"
+                      role="option"
+                      id={`command-option-${c.id}`}
+                      aria-selected={active}
+                      tabIndex={-1}
                       onMouseEnter={() => setCursor(idx)}
                       onClick={() => {
                         c.run();
